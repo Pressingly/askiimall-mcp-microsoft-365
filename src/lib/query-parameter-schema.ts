@@ -96,16 +96,16 @@ export function queryParameterSchema(
       schema = z.string();
       break;
     case 'top':
-      // Intersect so a stricter bound from the provider is never relaxed.
+      // A stricter bound from the provider is never relaxed: zod keeps every max check.
       // Fork: the limit goes on the number schema itself, not an intersection, so the
       // advertised JSON schema stays one `integer` with a `maximum`. mcpo builds its
       // request model from that schema and reads no `allOf`, so an intersection
       // reached the model as an untyped field (test/query-option-allowlist.test.ts).
       if (config?.maxTop !== undefined) {
-        schema =
-          source instanceof z.ZodNumber
-            ? source.max(config.maxTop)
-            : source.and(z.number().max(config.maxTop));
+        if (!(source instanceof z.ZodNumber)) {
+          throw new Error('$top is not a number schema, so its maxTop limit cannot be set');
+        }
+        schema = source.max(config.maxTop);
       }
       break;
   }

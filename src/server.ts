@@ -1755,21 +1755,26 @@ class MicrosoftGraphServer {
     await stdioHandle?.close();
     const mcpHandler = this.mcpHandler;
     this.mcpHandler = null;
+    // Fork: with drain (SIGTERM, src/lib/graceful-shutdown.ts) the listeners close
+    // first and drop only idle sockets, so a request in flight of either protocol
+    // era finishes before mcpHandler.close() aborts modern exchanges
+    // (test/graceful-shutdown.test.ts).
+    const closeListeners = () =>
+      Promise.all(
+        servers.map(
+          (server) =>
+            new Promise<void>((resolve) => {
+              server.close(() => resolve());
+              if (drain) server.closeIdleConnections();
+              else server.closeAllConnections();
+            })
+        )
+      );
+    if (drain) await closeListeners();
     await mcpHandler?.close();
     // A request still running (a 2025-era call waiting on Graph, or a socket the
-    // client keeps alive) would hold server.close() open, so drop them all.
-    // Fork: with drain (SIGTERM, src/lib/graceful-shutdown.ts) only idle sockets
-    // are dropped, so a request in flight finishes (test/graceful-shutdown.test.ts).
-    await Promise.all(
-      servers.map(
-        (server) =>
-          new Promise<void>((resolve) => {
-            server.close(() => resolve());
-            if (drain) server.closeIdleConnections();
-            else server.closeAllConnections();
-          })
-      )
-    );
+    // client keeps alive) would hold server.close() open, so drop them all
+    if (!drain) await closeListeners();
   }
 }
 

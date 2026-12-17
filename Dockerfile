@@ -37,5 +37,7 @@ ENTRYPOINT ["node", "dist/index.js"]
 # teams-chat preset (work-account scopes, so --org-mode registers it too):
 # chats and channels, read and send, not upstream's 69-tool teams preset.
 # Never --allowed-scopes: /authorize must pass on the scope each AskiiMall
-# service asks for.
-CMD ["--http", "0.0.0.0:3000", "-v", "--preset", "onedrive,sharepoint,mail,teams-chat", "--org-mode"]
+# service asks for. --enable-dynamic-registration: mcpo registers each service
+# through /register, and upstream turns Dynamic Client Registration off by
+# default since v0.185.0.
+CMD ["--http", "0.0.0.0:3000", "-v", "--preset", "onedrive,sharepoint,mail,teams-chat", "--org-mode", "--enable-dynamic-registration"]

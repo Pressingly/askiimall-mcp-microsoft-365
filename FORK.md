@@ -44,25 +44,26 @@ upstream merges stay simple. Our notes live in this file only.
 
 ## Our patches
 
-| What it does                                                                                                                      | Commit    | Upstream files we edit                                                                      | Test that guards it                    |
-| --------------------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------- | -------------------------------------- |
-| Sign-in popups stay connected (COOP), and an ID token is always requested                                                         | `0fb252b` | `src/server.ts`, `test/obo-authorize-extra-scopes.test.ts`                                  | `test/authorize-popup-sign-in.test.ts` |
-| Upstream's release jobs run only in upstream's repository                                                                         | `64cfd9f` | `.github/workflows/release.yml`                                                             | `test/fork-upstream-workflows.test.ts` |
-| Without `MS365_MCP_PKCE_SECRET`, standard PKCE challenges go straight to Microsoft, so any copy of the server can answer `/token` | `04cc03e` | `src/server.ts`, `test/public-client-token-exchange.test.ts`, `test/stateless-pkce.test.ts` | `test/pkce-passthrough.test.ts`        |
-| HTTP mode uses only the caller's token, never `MS365_MCP_OAUTH_TOKEN`                                                             | `7caf3de` | `src/auth.ts`, `src/server.ts`, `test/http-account-param.test.ts`                           | `test/server-held-token.test.ts`       |
-| Requests in flight finish on SIGTERM, then the server exits                                                                       | `28775e7` | `src/index.ts`, `src/server.ts` (`stop({ drain })`)                                         | `test/graceful-shutdown.test.ts`       |
-| Tool registration logs at debug, not on every `/mcp` request                                                                      | `b70f551` | `src/graph-tools.ts`, 23 upstream test files                                                | `test/registration-logging.test.ts`    |
-| `/token` passes Microsoft's 429 and 5xx through, so a gateway keeps the sign-in                                                   | `0bcea0b` | `src/lib/microsoft-auth.ts`                                                                 | `test/gateway-token.test.ts`           |
-| The image starts as the OneDrive server; its tool list is pinned                                                                  | `ff23874` | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
-| A read-only `sharepoint` preset of the five site tools; the sensitivity-labels tool leaves `onedrive`                             | `82c3220` | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/sharepoint-preset.test.ts`       |
-| The image starts as the OneDrive and SharePoint server, in org mode                                                               | `5da8472` | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
-| The image also serves Outlook mail, the whole `mail` preset                                                                       | `b07a38b` | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
-| A `teams-chat` preset of the 15 chat and channel tools                                                                            | `a1c97e4` | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/teams-chat-preset.test.ts`       |
-| The image also serves Teams chats and channels                                                                                    | `b97ca0b` | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
-| `send-mail` keeps a copy in Sent Items unless the caller says not to                                                              | `663a295` | `bin/modules/simplified-openapi.mjs`                                                        | `test/send-mail-sent-items.test.ts`    |
-| `list-channel-messages` tells the model its messages come sorted and that `$top` stops at 50                                      | `7e3b47a` | `src/endpoints.json`                                                                        | `test/teams-chat-preset.test.ts`       |
-| The served OneDrive, SharePoint and Teams tools offer only the OData query options Graph accepts (`queryParams`, `maxTop`)        | `cf5dff3` | `src/endpoints.json`, `test/tool-schema.test.ts`                                            | `test/query-option-allowlist.test.ts`  |
-| A `maxTop` limit goes on the `$top` number schema, not an `allOf` intersection that mcpo cannot read                              | `cf5dff3` | `src/lib/query-parameter-schema.ts`                                                         | `test/query-option-allowlist.test.ts`  |
+| What it does                                                                                                                      | Commit            | Upstream files we edit                                                                      | Test that guards it                    |
+| --------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------- | -------------------------------------- |
+| Sign-in popups stay connected (COOP), and an ID token is always requested                                                         | `0fb252b`         | `src/server.ts`, `test/obo-authorize-extra-scopes.test.ts`                                  | `test/authorize-popup-sign-in.test.ts` |
+| Upstream's release jobs run only in upstream's repository                                                                         | `64cfd9f`         | `.github/workflows/release.yml`                                                             | `test/fork-upstream-workflows.test.ts` |
+| Without `MS365_MCP_PKCE_SECRET`, standard PKCE challenges go straight to Microsoft, so any copy of the server can answer `/token` | `04cc03e`         | `src/server.ts`, `test/public-client-token-exchange.test.ts`, `test/stateless-pkce.test.ts` | `test/pkce-passthrough.test.ts`        |
+| HTTP mode uses only the caller's token, never `MS365_MCP_OAUTH_TOKEN`                                                             | `7caf3de`         | `src/auth.ts`, `src/server.ts`, `test/http-account-param.test.ts`                           | `test/server-held-token.test.ts`       |
+| Requests in flight finish on SIGTERM, then the server exits                                                                       | `28775e7`         | `src/index.ts`, `src/server.ts` (`stop({ drain })`)                                         | `test/graceful-shutdown.test.ts`       |
+| Tool registration logs at debug, not on every `/mcp` request                                                                      | `b70f551`         | `src/graph-tools.ts`, 23 upstream test files                                                | `test/registration-logging.test.ts`    |
+| `/token` passes Microsoft's 429 and 5xx through, so a gateway keeps the sign-in                                                   | `0bcea0b`         | `src/lib/microsoft-auth.ts`                                                                 | `test/gateway-token.test.ts`           |
+| The image starts as the OneDrive server; its tool list is pinned                                                                  | `ff23874`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| A read-only `sharepoint` preset of the five site tools; the sensitivity-labels tool leaves `onedrive`                             | `82c3220`         | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/sharepoint-preset.test.ts`       |
+| The image starts as the OneDrive and SharePoint server, in org mode                                                               | `5da8472`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| The image also serves Outlook mail, the whole `mail` preset                                                                       | `b07a38b`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| A `teams-chat` preset of the 15 chat and channel tools                                                                            | `a1c97e4`         | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/teams-chat-preset.test.ts`       |
+| The image also serves Teams chats and channels                                                                                    | `b97ca0b`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| The image turns on Dynamic Client Registration, off by default upstream since v0.185.0; mcpo registers through `/register`        | merge of v0.206.2 | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| `send-mail` keeps a copy in Sent Items unless the caller says not to                                                              | `663a295`         | `bin/modules/simplified-openapi.mjs`                                                        | `test/send-mail-sent-items.test.ts`    |
+| `list-channel-messages` tells the model its messages come sorted and that `$top` stops at 50                                      | `7e3b47a`         | `src/endpoints.json`                                                                        | `test/teams-chat-preset.test.ts`       |
+| The served OneDrive, SharePoint and Teams tools offer only the OData query options Graph accepts (`queryParams`, `maxTop`)        | `cf5dff3`         | `src/endpoints.json`, `test/tool-schema.test.ts`                                            | `test/query-option-allowlist.test.ts`  |
+| A `maxTop` limit goes on the `$top` number schema, not an `allOf` intersection that mcpo cannot read                              | `cf5dff3`         | `src/lib/query-parameter-schema.ts`                                                         | `test/query-option-allowlist.test.ts`  |
 
 Our own files, which upstream does not have:
 
@@ -108,7 +109,8 @@ git push -u origin HEAD
 ## Adding a Microsoft 365 product
 
 The image's `CMD` in `Dockerfile` sets the tools the server serves (today
-`--preset onedrive,sharepoint,mail,teams-chat --org-mode`). To add a
+`--preset onedrive,sharepoint,mail,teams-chat --org-mode
+--enable-dynamic-registration`). To add a
 product, change the `CMD` and update the pinned tool list in
 `test/gateway-tool-list.test.ts` in the same PR.
 
@@ -127,7 +129,8 @@ The new product's list tools offer the eight OData query options Microsoft's
 spec gives nearly every list endpoint, and many Graph APIs answer some of them
 with 400. For each new tool, keep the options its reference page names and a
 live request to Graph accepts, as the header of
-`test/query-option-allowlist.test.ts` says. Put them in the tool's
+`test/query-option-allowlist.test.ts` says, and note the page and the probe
+above the tool's row in that test. Put them in the tool's
 `queryParams` in `src/endpoints.json`, with `skiptoken` too for a tool that
 pages, and Graph's `$top` limit in `maxTop`. Give the tool a row in the test.
 A tool that keeps all eight needs no `queryParams`; mail has none.
