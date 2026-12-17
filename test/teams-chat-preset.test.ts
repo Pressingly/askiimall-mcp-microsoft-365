@@ -92,7 +92,7 @@ describe('teams-chat preset contract', () => {
 
   // Asked for the newest messages of a channel, the model sent $orderby and got
   // 400 "Query option 'OrderBy' is not allowed" (seen live in Askii's Teams
-  // connector). The tool no longer offers $orderby (query-option-allowlist.ts),
+  // connector). The tool no longer offers $orderby (queryParams in endpoints.json),
   // so the tip tells the model the order it gets instead of a 400 it cannot meet.
   it('tells the model the order channel messages come in and the $top limit', () => {
     const tip = presetEndpoints.find((e) => e.toolName === 'list-channel-messages')?.llmTip;

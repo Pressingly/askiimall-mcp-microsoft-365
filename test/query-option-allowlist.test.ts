@@ -13,12 +13,9 @@
  * MCP client, as a gateway does.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { registerGraphTools } from '../src/graph-tools.js';
-import { capQueryTop } from '../src/lib/query-option-allowlist.js';
 import type { GraphClient } from '../src/graph-client.js';
 
 vi.mock('../src/logger.js', () => ({
@@ -35,7 +32,7 @@ const ODATA_OPTIONS = ['top', 'skip', 'search', 'filter', 'count', 'orderby', 's
 async function connectedClient() {
   const graphRequest = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: '{}' }] });
   const server = new McpServer({ name: 'test', version: '0.0.0' });
-  registerGraphTools(server, { graphRequest } as unknown as GraphClient, false, undefined, true);
+  registerGraphTools(server, { graphRequest } as unknown as GraphClient, { orgMode: true });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: 'test-client', version: '0.0.0' });
@@ -119,12 +116,6 @@ describe("Graph's $top limit", () => {
     expect(top.type).toBe('integer');
     expect(top.maximum).toBe(50);
     expect(top).not.toHaveProperty('allOf');
-  });
-
-  // No served tool reaches this today: a capped tool whose $top is not a number
-  // could only be capped with an intersection, which mcpo reads as an untyped field.
-  it('refuses to cap a $top that is not a number schema, naming the tool', () => {
-    expect(() => capQueryTop('list-chats', z.string(), z.string())).toThrow(/list-chats/);
   });
 });
 

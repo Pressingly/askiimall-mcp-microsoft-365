@@ -11,9 +11,8 @@
  * advertised schema, tools/call for what reaches Graph.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { registerGraphTools } from '../src/graph-tools.js';
 import type { GraphClient } from '../src/graph-client.js';
 
@@ -41,7 +40,7 @@ const message = {
 async function connectedClient() {
   const graphRequest = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: '{}' }] });
   const server = new McpServer({ name: 'test', version: '0.0.0' });
-  registerGraphTools(server, { graphRequest } as unknown as GraphClient, false);
+  registerGraphTools(server, { graphRequest } as unknown as GraphClient);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: 'test-client', version: '0.0.0' });

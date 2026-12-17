@@ -11,8 +11,11 @@ export function createAndSaveSimplifiedOpenAPI(
   const allEndpoints = JSON.parse(fs.readFileSync(endpointsFile, 'utf8'));
   // Each spec is trimmed against only the endpoints targeting its version. Entries
   // without an explicit apiVersion default to v1.0, so existing endpoints are unchanged.
+  // An entry with fixedBody shares another tool's operation (see EndpointConfig in
+  // src/graph-tools.ts), so it adds nothing to the spec.
   const endpoints = allEndpoints.filter(
-    (endpoint) => !endpoint.disabled && (endpoint.apiVersion ?? 'v1.0') === apiVersion
+    (endpoint) =>
+      !endpoint.disabled && !endpoint.fixedBody && (endpoint.apiVersion ?? 'v1.0') === apiVersion
   );
 
   const spec = fs.readFileSync(openapiFile, 'utf8');
@@ -28,12 +31,20 @@ export function createAndSaveSimplifiedOpenAPI(
     }
   }
 
+  // Strip Microsoft's raw @odata.type metadata from published paths before applying
+  // endpoints.json requestBodySchema overrides so opt-in overrides can explicitly expose
+  // @odata.type when an endpoint uses an abstract base schema (e.g. attachments).
+  if (openApiSpec.paths) {
+    removeODataTypeRecursively(openApiSpec.paths);
+  }
+
   // Two cases handled here:
   //  1. The method is missing entirely (Microsoft never published this operation):
   //     synthesize the whole operation from endpoints.json.
   //  2. The method exists but the endpoint declares its own requestBodySchema
   //     (Microsoft published a deprecated/malformed/private-preview body our generator
-  //     can't consume): override ONLY the request body and keep Microsoft's published
+  //     can't consume, or a body far bigger than what the operation accepts, #757):
+  //     override ONLY the request body and keep Microsoft's published
   //     responses/parameters intact, so we don't silently drop upstream fields or mask
   //     a future upstream fix. requestBodySchema is explicit opt-in per endpoint.
   for (const endpoint of endpoints) {
@@ -153,6 +164,9 @@ export function createAndSaveSimplifiedOpenAPI(
               return param;
             });
           }
+          if (eo.extraQueryParams) {
+            operation.parameters = applyExtraQueryParams(operation.parameters, eo);
+          }
         } else {
           delete value[method];
         }
@@ -160,9 +174,10 @@ export function createAndSaveSimplifiedOpenAPI(
     }
   }
 
-  if (apiVersion === 'beta') {
-    normalizeWildcardSuccessResponses(openApiSpec.paths);
-  }
+  // Both specs: Microsoft declares most success responses under the wildcard `2XX`, which
+  // openapi-zod-client ignores - every endpoint's `response` then generates as z.void()
+  // and no tool can declare an outputSchema from it.
+  normalizeWildcardSuccessResponses(openApiSpec.paths);
 
   if (openApiSpec.components && openApiSpec.components.schemas) {
     removeODataTypeRecursively(openApiSpec.components.schemas);
@@ -170,7 +185,6 @@ export function createAndSaveSimplifiedOpenAPI(
   }
 
   if (openApiSpec.paths) {
-    removeODataTypeRecursively(openApiSpec.paths);
     simplifyAnyOfInPaths(openApiSpec.paths);
   }
 
@@ -179,6 +193,32 @@ export function createAndSaveSimplifiedOpenAPI(
   pruneUnusedSchemas(openApiSpec, usedSchemas);
 
   fs.writeFileSync(openapiTrimmedFile, yaml.dump(openApiSpec));
+}
+
+// Adds the optional query params an endpoint declares in extraQueryParams (name -> JSON
+// Schema), for options Microsoft's spec leaves out. A same-named spec param is replaced, not
+// kept beside ours: the spec is downloaded fresh, so the build must survive Microsoft adding it.
+export function applyExtraQueryParams(parameters, endpoint, warn = console.warn) {
+  const extras = Object.entries(endpoint.extraQueryParams ?? {});
+  if (extras.length === 0) return parameters;
+
+  const bare = (name) => String(name).replace(/^\$/, '').toLowerCase();
+  const declared = new Set(extras.map(([name]) => bare(name)));
+  const kept = (parameters ?? []).filter((param) => {
+    if (param.in !== 'query' || !declared.has(bare(param.name))) return true;
+    warn(
+      `${endpoint.toolName}: the spec now has query param ${param.name}; using extraQueryParams`
+    );
+    return false;
+  });
+  const added = extras.map(([name, { description, ...schema }]) => ({
+    name,
+    in: 'query',
+    required: false,
+    ...(description === undefined ? {} : { description }),
+    schema,
+  }));
+  return [...kept, ...added];
 }
 
 // Microsoft's spec is generated from CSDL, so operations that are plain CRUD over a
@@ -299,7 +339,7 @@ export function synthesizeDescriptionFromToolName(toolName) {
   }
   if (!verb) return null;
 
-  // reply-to-chat-message: the verb phrase already ends in that preposition.
+  // reply-to-channel-message: the verb phrase already ends in that preposition.
   if (parts[0] === 'to' && verb.endsWith(' to')) parts.shift();
   if (parts.length === 0) return null;
 

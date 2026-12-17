@@ -101,8 +101,10 @@ const MAIL_TOOLS = [
   'delete-mail-attachment',
   'delete-mail-folder',
   'delete-mail-message',
+  'delete-mail-message-skip-deleted-items',
   'delete-mail-rule',
   'forward-mail-message',
+  'get-mail-attachment-content',
   'get-mail-message',
   'get-mail-message-mime',
   'get-mail-tips',
@@ -119,6 +121,7 @@ const MAIL_TOOLS = [
   'list-supported-languages',
   'list-supported-time-zones',
   'move-mail-message',
+  'read-mail-text',
   'reply-all-mail-message',
   'reply-mail-message',
   'send-draft-message',
@@ -150,7 +153,7 @@ const TEAMS_TOOLS = [
   'send-chat-message',
 ];
 // download-bytes-to-file writes to the server's own disk and is hidden over HTTP.
-const HELPER_TOOLS = ['download-bytes', 'get-download-url'];
+const HELPER_TOOLS = ['download-bytes', 'get-download-url', 'get-upload-url'];
 
 function dockerInstruction(name: string): string[] | undefined {
   const line = readFileSync(DOCKERFILE, 'utf8')
