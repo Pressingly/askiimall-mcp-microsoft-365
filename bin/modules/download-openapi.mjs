@@ -1,50 +1,43 @@
 import fs from 'fs';
+import path from 'path';
+import { createHash } from 'crypto';
 
-// The msgraph-metadata commit both specs come from. The generated client is not in
-// git, so a branch here would let the same commit of this repo build different tools
-// on different days. Move it forward in a commit of its own, for example when a new
-// endpoint needs a newer spec. A copy already in openapi/ is reused: after changing
-// this, run `npm run generate -- --force`.
-const GRAPH_SPEC_COMMIT = '7b2914c8ad1340129f52aa785f13c074cb46fd7c'; // master, 2026-09-29
+export const GRAPH_METADATA_REVISION = '411a1a7976f32abecef2422005fac0d22e4b6c8a';
+const GRAPH_OPENAPI_ROOT = `https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/${GRAPH_METADATA_REVISION}/openapi`;
 
-const DEFAULT_OPENAPI_URL = `https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/${GRAPH_SPEC_COMMIT}/openapi/v1.0/openapi.yaml`;
+// Update this revision and both hashes together to adopt new Microsoft metadata.
+export const GRAPH_OPENAPI = {
+  'v1.0': {
+    url: `${GRAPH_OPENAPI_ROOT}/v1.0/openapi.yaml`,
+    sha256: 'bd6385c5eb3df05a69da5f39359d9df61a44d0032d9b2234a97f4c29c0826d4d',
+  },
+  beta: {
+    url: `${GRAPH_OPENAPI_ROOT}/beta/openapi.yaml`,
+    sha256: '906f72ba16b7351f0459397828082ebbaa0baa7e08a0c903a0b63f8a30eff67e',
+  },
+};
 
-// Microsoft publishes a parallel /beta OpenAPI spec at the same path root. Endpoints
-// flagged "apiVersion": "beta" in endpoints.json are generated from this spec instead.
-export const BETA_OPENAPI_URL = `https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/${GRAPH_SPEC_COMMIT}/openapi/beta/openapi.yaml`;
-
-export async function downloadGraphOpenAPI(
-  targetDir,
-  targetFile,
-  openapiUrl = DEFAULT_OPENAPI_URL,
-  forceDownload = false
-) {
-  if (!fs.existsSync(targetDir)) {
-    console.log(`Creating directory: ${targetDir}`);
-    fs.mkdirSync(targetDir, { recursive: true });
+function verifySpec(content, sha256, source) {
+  if (createHash('sha256').update(content).digest('hex') !== sha256) {
+    throw new Error(`SHA-256 mismatch for OpenAPI specification: ${source}`);
   }
+}
 
+export async function downloadGraphOpenAPI(targetFile, { url, sha256 }, forceDownload = false) {
   if (fs.existsSync(targetFile) && !forceDownload) {
-    console.log(`OpenAPI specification already exists at ${targetFile}`);
-    console.log('Use --force to download again');
+    verifySpec(fs.readFileSync(targetFile), sha256, `${targetFile} (retry with --force)`);
     return false;
   }
 
-  console.log(`Downloading OpenAPI specification from ${openapiUrl}`);
-
-  try {
-    const response = await fetch(openapiUrl);
-
-    if (!response.ok) {
-      throw new Error(`Failed to download: ${response.status} ${response.statusText}`);
-    }
-
-    const content = await response.text();
-    fs.writeFileSync(targetFile, content);
-    console.log(`OpenAPI specification downloaded to ${targetFile}`);
-    return true;
-  } catch (error) {
-    console.error('Error downloading OpenAPI specification:', error.message);
-    throw error;
+  console.log(`Downloading OpenAPI specification from ${url}`);
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download: ${response.status} ${response.statusText}`);
   }
+
+  const content = Buffer.from(await response.arrayBuffer());
+  verifySpec(content, sha256, url);
+  fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+  fs.writeFileSync(targetFile, content);
+  return true;
 }

@@ -1,10 +1,24 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
+import { withServedInputSchema } from '../src/lib/body-schema-budget.js';
 import {
   normalizeToolSchemaRefs,
-  installToolSchemaRefNormalization,
+  tidyToolJsonSchema,
+  toolInputJsonSchema,
 } from '../src/normalize-tool-schema.js';
+
+async function listTools(server: McpServer) {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: 'test-client', version: '0.0.0' });
+  await client.connect(clientTransport);
+  const { tools } = await client.listTools();
+  await client.close();
+  await server.close();
+  return tools;
+}
 
 // Collect every $ref value in a schema.
 function collectRefs(node: unknown, out: string[] = []): string[] {
@@ -136,6 +150,36 @@ describe('normalizeToolSchemaRefs', () => {
     for (const r of refs) expect(resolvePointer(out, r)).toBeDefined();
   });
 
+  it('still inlines scalar defs when the rest would more than double the schema', () => {
+    // create-planner-plan and create-sharepoint-list-item take this path: the fat def
+    // keeps its ref, but confirm must not hide its type behind one (#793)
+    const shared = {
+      type: 'object',
+      properties: Object.fromEntries(
+        Array.from({ length: 40 }, (_, i) => [
+          `field${i}`,
+          { type: 'string', description: 'x'.repeat(40) },
+        ])
+      ),
+    };
+    const properties: Record<string, unknown> = {
+      shared,
+      flag: { type: 'boolean' },
+      confirm: { description: 'Approved.', allOf: [{ $ref: '#/properties/flag' }] },
+    };
+    for (let i = 0; i < 10; i++) properties[`use${i}`] = { $ref: '#/properties/shared' };
+
+    const out = normalizeToolSchemaRefs({ type: 'object', properties });
+    tidyToolJsonSchema(out);
+    const served = out.properties as Record<string, unknown>;
+    expect(served.confirm).toEqual({ type: 'boolean', description: 'Approved.' });
+    expect(served.use0).toEqual({ $ref: expect.stringMatching(/^#\/\$defs\//) });
+    expect(Object.keys(out.$defs as object)).toHaveLength(1);
+    const refs = collectRefs(out);
+    expect(refs.every((r) => r.startsWith('#/$defs/'))).toBe(true);
+    for (const r of refs) expect(resolvePointer(out, r)).toBeDefined();
+  });
+
   it('still inlines a small def reused many times', () => {
     // Same shape, tiny def - 10 copies still fit under the cap
     const properties: Record<string, unknown> = { shared: { type: 'string' } };
@@ -146,12 +190,25 @@ describe('normalizeToolSchemaRefs', () => {
     expect((out.properties as Record<string, unknown>).use7).toEqual({ type: 'string' });
   });
 
-  it('skips inlining entirely once any def is cyclic', () => {
-    // `wrapper` would expand fine on its own, but `body` recurses so a ref survives
-    // regardless. Expanding wrapper would just add bytes.
+  it('inlines scalar defs while retaining complex defs alongside a recursive def', () => {
     const schema = {
       type: 'object',
       properties: {
+        confirm: {
+          description: 'Set only after approval.',
+          allOf: [{ $ref: '#/properties/confirmType' }],
+        },
+        confirmType: { type: 'boolean' },
+        excludeResponse: {
+          description: 'Omit the response body.',
+          allOf: [{ $ref: '#/properties/excludeType' }],
+        },
+        excludeType: { type: 'boolean' },
+        includeHeaders: {
+          description: 'Include response headers.',
+          allOf: [{ $ref: '#/properties/headersType' }],
+        },
+        headersType: { type: 'boolean' },
         body: {
           type: 'object',
           properties: {
@@ -164,7 +221,21 @@ describe('normalizeToolSchemaRefs', () => {
       },
     };
     const out = normalizeToolSchemaRefs(schema);
+    tidyToolJsonSchema(out);
     expect(Object.keys(out.$defs as object)).toHaveLength(2); // body and wrapper both kept
+    const properties = out.properties as Record<string, Record<string, unknown>>;
+    expect(properties.confirm).toEqual({
+      type: 'boolean',
+      description: 'Set only after approval.',
+    });
+    expect(properties.excludeResponse).toEqual({
+      type: 'boolean',
+      description: 'Omit the response body.',
+    });
+    expect(properties.includeHeaders).toEqual({
+      type: 'boolean',
+      description: 'Include response headers.',
+    });
     const refs = collectRefs(out);
     expect(refs.every((r) => r.startsWith('#/$defs/'))).toBe(true);
     for (const r of refs) expect(resolvePointer(out, r)).toBeDefined();
@@ -389,6 +460,23 @@ describe('normalizeToolSchemaRefs', () => {
     });
   });
 
+  it('keeps an existing def named __proto__', () => {
+    // A plain assignment would hit the prototype setter and drop the def, leaving its ref
+    // dangling
+    const schema = JSON.parse(`{
+      "type": "object",
+      "properties": {
+        "shared": { "type": "object", "properties": { "email": { "type": "string" } } },
+        "a": { "$ref": "#/properties/shared" },
+        "b": { "$ref": "#/$defs/__proto__" }
+      },
+      "$defs": { "__proto__": { "type": "string" } }
+    }`);
+    const out = normalizeToolSchemaRefs(schema);
+    expect(Object.keys(out.$defs as object)).toEqual(['__proto__']);
+    for (const r of collectRefs(out)) expect(resolvePointer(out, r)).toBeDefined();
+  });
+
   it('terminates on a cycle that runs through a pre-existing def', () => {
     // findCyclicDefs only sees edges between hoisted defs, so this cycle is invisible to
     // it. Termination rests on refusing to expand a name we didn't hoist.
@@ -449,7 +537,7 @@ describe('normalizeToolSchemaRefs', () => {
   });
 });
 
-describe('installToolSchemaRefNormalization (end-to-end against the real SDK)', () => {
+describe('withServedInputSchema (end-to-end against the real SDK)', () => {
   it('normalizes recursive tool schemas in the tools/list response', async () => {
     const server = new McpServer({ name: 'test', version: '0.0.0' });
 
@@ -460,36 +548,176 @@ describe('installToolSchemaRefNormalization (end-to-end against the real SDK)', 
       z.object({ name: z.string().optional(), childFolders: z.array(folder).optional() })
     );
 
+    // Built like the confirm and excludeResponse params graph-tools adds to every tool
     server.registerTool(
       'create-folder',
-      { description: 'create', inputSchema: z.object({ body: folder }).passthrough() },
+      {
+        description: 'create',
+        inputSchema: withServedInputSchema(
+          z
+            .object({
+              body: folder,
+              confirm: z.boolean().optional().describe('Approved.'),
+              excludeResponse: z.boolean().optional().describe('Exclude the response'),
+            })
+            .loose(),
+          'create-folder'
+        ),
+      },
       async () => ({ content: [] })
     );
 
-    installToolSchemaRefNormalization(server);
+    const tools = await listTools(server);
 
-    const handler = (
-      server.server as unknown as {
-        _requestHandlers: Map<string, (req: unknown, extra: unknown) => Promise<unknown>>;
-      }
-    )._requestHandlers.get('tools/list')!;
-
-    const result = (await handler(
-      { method: 'tools/list' },
-      { signal: new AbortController().signal }
-    )) as { tools: Array<{ name: string; inputSchema: unknown }> };
-
-    const tool = result.tools.find((t) => t.name === 'create-folder')!;
+    const tool = tools.find((t) => t.name === 'create-folder')!;
     const refs = collectRefs(tool.inputSchema);
     expect(refs.length).toBeGreaterThan(0); // the recursion did produce a ref
     expect(refs.every((r) => r.startsWith('#/$defs/'))).toBe(true);
     for (const r of refs) expect(resolvePointer(tool.inputSchema, r)).toBeDefined();
+    // The recursion must not hide the type of a flag next to it (#793)
+    const properties = (tool.inputSchema as { properties: Record<string, unknown> }).properties;
+    expect(properties.confirm).toEqual({ type: 'boolean', description: 'Approved.' });
+    expect(properties.excludeResponse).toEqual({
+      type: 'boolean',
+      description: 'Exclude the response',
+    });
   });
 
-  it('no-ops without throwing when no tools/list handler exists', () => {
-    // A fresh server with no tools registered has no tools/list handler yet, so the
-    // installer must fall back gracefully rather than crash startup.
+  // zod 4's own conversion inlines every shared sub-schema and writes them in its own
+  // dialect; tools/list should still hand out the zod 3 shape.
+  it('serves zod 4 schemas in the zod 3 shape', async () => {
     const server = new McpServer({ name: 'test', version: '0.0.0' });
-    expect(() => installToolSchemaRefNormalization(server)).not.toThrow();
+    const timeZone = z
+      .object({ dateTime: z.string(), timeZone: z.string().nullish() })
+      .partial()
+      .loose();
+    const body = z
+      .object({
+        start: timeZone,
+        end: timeZone,
+        subject: z.string().describe('The subject.').nullish(),
+        createdDateTime: z
+          .string()
+          .regex(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T.*$/)
+          .datetime({ offset: true })
+          .nullish(),
+        reminderMinutes: z.number().int(),
+      })
+      .partial()
+      .loose();
+    const flag = z.boolean().describe('Shared');
+    server.registerTool(
+      'create-event',
+      {
+        description: 'create',
+        inputSchema: withServedInputSchema(
+          z
+            .object({ body, excludeResponse: flag.optional().describe('Exclude the response') })
+            .loose(),
+          'create-event'
+        ),
+      },
+      async () => ({ content: [] })
+    );
+    const tools = await listTools(server);
+
+    const schema = tools[0].inputSchema as Record<string, unknown>;
+    const text = JSON.stringify(schema);
+    expect(collectRefs(schema)).toEqual([]);
+    expect(text).not.toContain('allOf');
+    expect(text).not.toContain('definitions');
+    expect(text).not.toContain(String(Number.MAX_SAFE_INTEGER));
+    const properties = (schema.properties as Record<string, Record<string, unknown>>).body
+      .properties as Record<string, Record<string, unknown>>;
+    expect(properties.subject).toEqual({ type: ['string', 'null'], description: 'The subject.' });
+    expect(properties.end).toEqual(properties.start);
+    const created = (properties.createdDateTime.anyOf as Record<string, unknown>[])[0];
+    expect(created).toEqual({
+      type: 'string',
+      format: 'date-time',
+      pattern: '^[0-9]{4,}-[0-9]{2}-[0-9]{2}T.*$',
+    });
+    expect(properties.reminderMinutes).toEqual({ type: 'integer' });
+    expect((schema.properties as Record<string, unknown>).excludeResponse).toEqual({
+      type: 'boolean',
+      description: 'Exclude the response',
+    });
+  });
+
+  it('builds the same schema per parameter as zod does for the whole object', () => {
+    type Folder = { name?: string; childFolders?: Folder[] };
+    const folder: z.ZodType<Folder> = z.lazy(() =>
+      z.object({ name: z.string().optional(), childFolders: z.array(folder).optional() })
+    );
+    const shared = z.object({ id: z.string() });
+    const schema = z
+      .object({
+        body: z.object({ a: shared, b: shared, folder }),
+        top: z.number().optional(),
+      })
+      .loose();
+    const ours = toolInputJsonSchema(schema);
+    const zods = z.toJSONSchema(schema, { target: 'draft-07', io: 'input', reused: 'ref' });
+    expect(ours.required).toEqual(['body']);
+    for (const r of collectRefs(ours)) expect(resolvePointer(ours, r)).toBeDefined();
+    const served = normalizeToolSchemaRefs(ours);
+    for (const r of collectRefs(served)) {
+      expect(r.startsWith('#/$defs/')).toBe(true);
+      expect(resolvePointer(served, r)).toBeDefined();
+    }
+    expect(JSON.stringify(served)).not.toContain('definitions');
+    // Same tree as zod's single pass once both are normalized
+    // zod's single pass leaves additionalProperties out where zod 3 said false
+    const dropAdditional = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      if (!Array.isArray(node)) delete (node as Record<string, unknown>).additionalProperties;
+      for (const value of Object.values(node)) dropAdditional(value);
+    };
+    const strip = (json: Record<string, unknown>) => {
+      const rest = normalizeToolSchemaRefs(json);
+      delete rest.$schema;
+      dropAdditional(rest);
+      return rest;
+    };
+    expect(strip(ours)).toEqual(strip(zods as Record<string, unknown>));
+  });
+});
+
+describe('toolInputJsonSchema', () => {
+  // zod 3 said additionalProperties: false for a plain z.object; zod 4 input mode says nothing
+  it('keeps the unknown-key policy zod 3 advertised', () => {
+    const nested = z.object({ a: z.string() });
+    const strip = toolInputJsonSchema(z.object({ nested: nested.optional() }));
+    expect(strip.additionalProperties).toBe(false);
+    const properties = strip.properties as Record<string, Record<string, unknown>>;
+    expect(properties.nested.additionalProperties).toBe(false);
+    expect(toolInputJsonSchema(z.object({}).strict()).additionalProperties).toBe(false);
+    expect(toolInputJsonSchema(z.object({}).loose()).additionalProperties).toBe(true);
+  });
+});
+
+describe('tidyToolJsonSchema', () => {
+  it('keeps an allOf around a $ref that carries a description', () => {
+    const node = { description: 'x', allOf: [{ $ref: '#/$defs/def0' }] };
+    tidyToolJsonSchema(node);
+    expect(node).toEqual({ description: 'x', allOf: [{ $ref: '#/$defs/def0' }] });
+  });
+
+  it('unwraps a bare allOf around a $ref', () => {
+    const node: Record<string, unknown> = { allOf: [{ $ref: '#/$defs/def0' }] };
+    tidyToolJsonSchema(node);
+    expect(node).toEqual({ $ref: '#/$defs/def0' });
+  });
+
+  it('leaves an allOf alone when its keys clash with the parent', () => {
+    const node = { type: 'string', allOf: [{ type: 'number' }] };
+    tidyToolJsonSchema(node);
+    expect(node).toEqual({ type: 'string', allOf: [{ type: 'number' }] });
+  });
+
+  it('only folds nullable primitives', () => {
+    const node = { anyOf: [{ type: 'string', pattern: 'x' }, { type: 'null' }] };
+    tidyToolJsonSchema(node);
+    expect(node).toEqual({ anyOf: [{ type: 'string', pattern: 'x' }, { type: 'null' }] });
   });
 });

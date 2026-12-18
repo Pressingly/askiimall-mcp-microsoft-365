@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import MicrosoftGraphServer from '../src/server.js';
 import type AuthManager from '../src/auth.js';
 import { clearSecretsCache } from '../src/secrets.js';
+import MicrosoftGraphServer from '../src/server.js';
 
 const expressMocks = vi.hoisted(() => {
   type Handler = (req: Record<string, unknown>, res: Record<string, unknown>) => unknown;
@@ -52,15 +52,7 @@ vi.mock('express', () => ({
   default: expressMocks.express,
 }));
 
-vi.mock('@modelcontextprotocol/sdk/server/auth/router.js', () => ({
-  mcpAuthRouter: vi.fn(() => (_req: unknown, _res: unknown, next?: () => void) => next?.()),
-}));
-
 vi.mock('../src/graph-tools.js', () => graphToolMocks);
-
-vi.mock('../src/oauth-provider.js', () => ({
-  MicrosoftOAuthProvider: vi.fn(),
-}));
 
 vi.mock('../src/logger.js', () => ({
   default: {
@@ -218,14 +210,12 @@ describe('allowed scope HTTP behavior', () => {
     expect(graphToolMocks.registerGraphTools).toHaveBeenCalledWith(
       expect.anything(),
       {},
-      undefined,
-      'mail',
-      undefined,
-      expect.anything(),
-      false,
-      [],
-      'Mail.Read',
-      true
+      expect.objectContaining({
+        enabledTools: 'mail',
+        allowedScopes: 'Mail.Read',
+        httpMode: true,
+        userFields: undefined,
+      })
     );
   });
 });

@@ -208,4 +208,99 @@ describe('graceful shutdown of the HTTP server', () => {
     expect(JSON.parse(response.body).access_token).toBe('graph-access-token');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
   });
+
+  // The server speaks two MCP protocol eras on /mcp: 2025 clients (mcpo today) and
+  // 2026-07-28 clients (per-request _meta and Mcp-* headers). A tool call of either
+  // era that is waiting on Graph must finish too.
+  it.each([
+    ['2025', {}, {}],
+    [
+      '2026-07-28',
+      {
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'list-drives',
+      },
+      {
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    ],
+  ])(
+    'finishes a %s-era tools/call that is waiting on Graph, then exits 0',
+    async (_era, headers, params) => {
+      const graphReceived = deferred();
+      const graphAnswers = deferred();
+      vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.startsWith('https://graph.microsoft.com/')) {
+          graphReceived.resolve();
+          await graphAnswers.promise;
+          return Response.json({ value: [{ id: 'drive-1' }] });
+        }
+        return realFetch(input, init);
+      });
+      const signals = new EventEmitter();
+      const exit = vi.fn();
+      installGracefulShutdown(server, { signals, exit });
+
+      const inFlight = postJson(port, '/mcp', headers, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list-drives', arguments: {}, ...params },
+      });
+      await graphReceived.promise;
+
+      signals.emit('SIGTERM', 'SIGTERM');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(exit).not.toHaveBeenCalled();
+
+      graphAnswers.resolve();
+      const response = await inFlight;
+
+      expect(response.status).toBe(200);
+      const body = JSON.parse(response.body);
+      expect(body.error).toBeUndefined();
+      expect(JSON.stringify(body.result)).toContain('drive-1');
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    }
+  );
 });
+
+/** POST a JSON-RPC body to /mcp with a bearer token, on a connection of its own. */
+function postJson(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  payload: unknown
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        agent: false,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: 'Bearer a-graph-token',
+          ...headers,
+        },
+      },
+      (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => (text += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: text }));
+      }
+    );
+    req.on('error', reject);
+    req.end(JSON.stringify(payload));
+  });
+}

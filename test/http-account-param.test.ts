@@ -11,11 +11,11 @@
  *  - stdio / --trust-proxy-auth account routing is unchanged
  */
 import type { AccountInfo, Configuration } from '@azure/msal-node';
+import { McpServer } from '@modelcontextprotocol/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { registerGraphTools } from '../src/graph-tools.js';
-import GraphClient from '../src/graph-client.js';
 import AuthManager from '../src/auth.js';
+import GraphClient from '../src/graph-client.js';
+import { registerGraphTools } from '../src/graph-tools.js';
 import { requestContext } from '../src/request-context.js';
 
 vi.mock('../src/logger.js', () => ({
@@ -97,10 +97,11 @@ describe('Discussion #467: account parameter in HTTP/OAuth mode', () => {
     };
 
     const graphClient = new GraphClient(mockAuthManager as any, mockSecrets);
-    registerGraphTools(server, graphClient, false, undefined, false, mockAuthManager as any, true, [
-      'user1@domain.com',
-      'user2@domain.com',
-    ]);
+    registerGraphTools(server, graphClient, {
+      authManager: mockAuthManager as any,
+      multiAccount: true,
+      accountNames: ['user1@domain.com', 'user2@domain.com'],
+    });
     expect(capturedHandler).toBeDefined();
     return { fetchSpy, mockAuthManager };
   }
@@ -163,7 +164,11 @@ describe('Discussion #467: account parameter in HTTP/OAuth mode', () => {
 
     const result = await capturedHandler!({ account: 'user2@domain.com' });
 
-    expect(mockAuthManager.getTokenForAccount).toHaveBeenCalledWith('user2@domain.com');
+    // Second argument: the tool's scope groups, for --account-allowed-scopes
+    expect(mockAuthManager.getTokenForAccount).toHaveBeenCalledWith(
+      'user2@domain.com',
+      expect.any(Array)
+    );
     expect(result.isError).toBeUndefined();
     expect(fetchSpy).toHaveBeenCalled();
   });
@@ -187,7 +192,7 @@ describe('Discussion #467: list-accounts tip in OAuth bearer mode', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let listAccountsHandler: ((...args: any[]) => any) | undefined;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    vi.spyOn(server, 'tool').mockImplementation(((...args: any[]) => {
+    vi.spyOn(server, 'registerTool').mockImplementation(((...args: any[]) => {
       const name = args[0];
       const handler = args[args.length - 1];
       if (name === 'list-accounts' && typeof handler === 'function') {
@@ -249,5 +254,31 @@ describe('Discussion #467: AuthManager.getTokenForAccount in OAuth mode', () => 
     await auth.setOAuthToken('bearer-token');
 
     await expect(auth.getTokenForAccount()).resolves.toBe('bearer-token');
+  });
+
+  describe('MS365_MCP_OAUTH_TOKEN in the environment', () => {
+    const cached = { username: 'cached@domain.com', homeAccountId: 'cached.home' } as AccountInfo;
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    // Fork: the server never reads MS365_MCP_OAUTH_TOKEN (test/server-held-token.test.ts)
+    it.skip('turns OAuth mode on and supplies the token', async () => {
+      vi.stubEnv('MS365_MCP_OAUTH_TOKEN', 'env-token');
+      const auth = createAuth([cached]);
+
+      expect(auth.isOAuthModeEnabled()).toBe(true);
+      await expect(auth.getToken()).resolves.toBe('env-token');
+    });
+
+    it('counts as unset when it is empty', async () => {
+      vi.stubEnv('MS365_MCP_OAUTH_TOKEN', '');
+      const auth = createAuth([cached]);
+
+      expect(auth.isOAuthModeEnabled()).toBe(false);
+      await expect(auth.getToken()).resolves.toBe('silent-token');
+      await expect(auth.getTokenForAccount('cached@domain.com')).resolves.toBe('silent-token');
+    });
   });
 });

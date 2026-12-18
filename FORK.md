@@ -9,7 +9,7 @@ image's `CMD` in `Dockerfile` decides which tools it serves.
 `README.md` and the other upstream files stay as upstream wrote them, so
 upstream merges stay simple. Our notes live in this file only.
 
-**Last upstream merge:** `v0.157.2` (`004002c`, 2026-09-30).
+**Last upstream merge:** `v0.206.2` (`c660202`, 2026-12-16).
 
 ## Rules that no tool checks
 
@@ -44,27 +44,26 @@ upstream merges stay simple. Our notes live in this file only.
 
 ## Our patches
 
-| What it does                                                                                          | Commit    | Upstream files we edit                              | Test that guards it                    |
-| ----------------------------------------------------------------------------------------------------- | --------- | --------------------------------------------------- | -------------------------------------- |
-| Sign-in popups stay connected (COOP), and an ID token is always requested                             | `0fb252b` | `src/server.ts`                                     | `test/authorize-popup-sign-in.test.ts` |
-| Upstream's release jobs run only in upstream's repository                                             | `64cfd9f` | `.github/workflows/release.yml`                     | `test/fork-upstream-workflows.test.ts` |
-| Standard PKCE challenges go straight to Microsoft, so any copy of the server can answer `/token`      | `04cc03e` | `src/server.ts`                                     | `test/pkce-passthrough.test.ts`        |
-| HTTP mode uses only the caller's token, never `MS365_MCP_OAUTH_TOKEN`                                 | `7caf3de` | `src/auth.ts`, `src/server.ts`                      | `test/server-held-token.test.ts`       |
-| Requests in flight finish on SIGTERM, then the server exits                                           | `28775e7` | `src/index.ts`                                      | `test/graceful-shutdown.test.ts`       |
-| Tool registration logs at debug, not on every `/mcp` request                                          | `b70f551` | `src/graph-tools.ts`, 16 upstream test files        | `test/registration-logging.test.ts`    |
-| The image runs as the `node` user                                                                     | `8e42aba` | `Dockerfile`                                        | none: check `USER node` after a merge  |
-| The Graph spec comes from a fixed `msgraph-metadata` commit                                           | `7208ce1` | `bin/modules/download-openapi.mjs`, `.dockerignore` | `test/graph-spec-pinned.test.ts`       |
-| `/token` passes Microsoft's 429 and 5xx through, so a gateway keeps the sign-in                       | `0bcea0b` | `src/lib/microsoft-auth.ts`                         | `test/gateway-token.test.ts`           |
-| The image starts as the OneDrive server; its tool list is pinned                                      | `ff23874` | `Dockerfile`                                        | `test/gateway-tool-list.test.ts`       |
-| A read-only `sharepoint` preset of the five site tools; the sensitivity-labels tool leaves `onedrive` | `82c3220` | `src/endpoints.json`, `src/tool-categories.ts`      | `test/sharepoint-preset.test.ts`       |
-| The image starts as the OneDrive and SharePoint server, in org mode                                   | `5da8472` | `Dockerfile`                                        | `test/gateway-tool-list.test.ts`       |
-| The image also serves Outlook mail, the whole `mail` preset                                           | `b07a38b` | `Dockerfile`                                        | `test/gateway-tool-list.test.ts`       |
-| A `teams-chat` preset of the 15 chat and channel tools                                                | `a1c97e4` | `src/endpoints.json`, `src/tool-categories.ts`      | `test/teams-chat-preset.test.ts`       |
-| The image also serves Teams chats and channels                                                        | `b97ca0b` | `Dockerfile`                                        | `test/gateway-tool-list.test.ts`       |
-| `send-mail` keeps a copy in Sent Items unless the caller says not to                                  | `663a295` | `bin/modules/simplified-openapi.mjs`                | `test/send-mail-sent-items.test.ts`    |
-| `list-chat-messages` and `get-chat-message` ask for `Chat.Read`, the scope Graph requires for them    | `73c8e63` | `src/endpoints.json`                                | `test/teams-chat-preset.test.ts`       |
-| `list-channel-messages` tells the model its messages come sorted and that `$top` stops at 50          | `7e3b47a` | `src/endpoints.json`                                | `test/teams-chat-preset.test.ts`       |
-| The served OneDrive, SharePoint and Teams tools offer only the OData query options Graph accepts      | `cf5dff3` | `src/lib/query-parameter-schema.ts`                 | `test/query-option-allowlist.test.ts`  |
+| What it does                                                                                                                      | Commit            | Upstream files we edit                                                                      | Test that guards it                    |
+| --------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------- | -------------------------------------- |
+| Sign-in popups stay connected (COOP), and an ID token is always requested                                                         | `0fb252b`         | `src/server.ts`, `test/obo-authorize-extra-scopes.test.ts`                                  | `test/authorize-popup-sign-in.test.ts` |
+| Upstream's release jobs run only in upstream's repository                                                                         | `64cfd9f`         | `.github/workflows/release.yml`                                                             | `test/fork-upstream-workflows.test.ts` |
+| Without `MS365_MCP_PKCE_SECRET`, standard PKCE challenges go straight to Microsoft, so any copy of the server can answer `/token` | `04cc03e`         | `src/server.ts`, `test/public-client-token-exchange.test.ts`, `test/stateless-pkce.test.ts` | `test/pkce-passthrough.test.ts`        |
+| HTTP mode uses only the caller's token, never `MS365_MCP_OAUTH_TOKEN`                                                             | `7caf3de`         | `src/auth.ts`, `src/server.ts`, `test/http-account-param.test.ts`                           | `test/server-held-token.test.ts`       |
+| Requests in flight finish on SIGTERM, then the server exits                                                                       | `28775e7`         | `src/index.ts`, `src/server.ts` (`stop({ drain })`)                                         | `test/graceful-shutdown.test.ts`       |
+| Tool registration logs at debug, not on every `/mcp` request                                                                      | `b70f551`         | `src/graph-tools.ts`, 23 upstream test files                                                | `test/registration-logging.test.ts`    |
+| `/token` passes Microsoft's 429 and 5xx through, so a gateway keeps the sign-in                                                   | `0bcea0b`         | `src/lib/microsoft-auth.ts`                                                                 | `test/gateway-token.test.ts`           |
+| The image starts as the OneDrive server; its tool list is pinned                                                                  | `ff23874`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| A read-only `sharepoint` preset of the five site tools; the sensitivity-labels tool leaves `onedrive`                             | `82c3220`         | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/sharepoint-preset.test.ts`       |
+| The image starts as the OneDrive and SharePoint server, in org mode                                                               | `5da8472`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| The image also serves Outlook mail, the whole `mail` preset                                                                       | `b07a38b`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| A `teams-chat` preset of the 15 chat and channel tools                                                                            | `a1c97e4`         | `src/endpoints.json`, `src/tool-categories.ts`                                              | `test/teams-chat-preset.test.ts`       |
+| The image also serves Teams chats and channels                                                                                    | `b97ca0b`         | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| The image turns on Dynamic Client Registration, off by default upstream since v0.185.0; mcpo registers through `/register`        | merge of v0.206.2 | `Dockerfile`                                                                                | `test/gateway-tool-list.test.ts`       |
+| `send-mail` keeps a copy in Sent Items unless the caller says not to                                                              | `663a295`         | `bin/modules/simplified-openapi.mjs`                                                        | `test/send-mail-sent-items.test.ts`    |
+| `list-channel-messages` tells the model its messages come sorted and that `$top` stops at 50                                      | `7e3b47a`         | `src/endpoints.json`                                                                        | `test/teams-chat-preset.test.ts`       |
+| The served OneDrive, SharePoint and Teams tools offer only the OData query options Graph accepts (`queryParams`, `maxTop`)        | `cf5dff3`         | `src/endpoints.json`, `test/tool-schema.test.ts`                                            | `test/query-option-allowlist.test.ts`  |
+| A `maxTop` limit goes on the `$top` number schema, not an `allOf` intersection that mcpo cannot read                              | `cf5dff3`         | `src/lib/query-parameter-schema.ts`                                                         | `test/query-option-allowlist.test.ts`  |
 
 Our own files, which upstream does not have:
 
@@ -77,9 +76,6 @@ Our own files, which upstream does not have:
   `src/lib/graceful-shutdown.ts`, and this file.
 - `bin/modules/graph-spec-defaults.mjs`: corrects a default in Microsoft's
   Graph spec before the client is generated (`663a295`).
-- `src/lib/query-option-allowlist.ts`: per served tool, the OData query
-  options Graph accepts, and Graph's `$top` limit where it has one
-  (`cf5dff3`, `f838c9f`).
 
 ## Merging upstream
 
@@ -104,6 +100,8 @@ git push -u origin HEAD
 - `test/gateway-tool-list.test.ts` fails when upstream adds, renames or drops
   a tool we serve: check the change, then update the pinned list.
 - Check that `Dockerfile` still says `USER node`.
+- `PRESETS.md` is generated from the presets, ours included. On a conflict,
+  run `npm run generate` and stage what it writes.
 - Open a PR titled `chore: merge upstream v0.158.0`, merge it with a merge
   commit, then update "Last upstream merge" and the patch table.
 - Push the branch only. Never push upstream's tags to this repository.
@@ -111,7 +109,8 @@ git push -u origin HEAD
 ## Adding a Microsoft 365 product
 
 The image's `CMD` in `Dockerfile` sets the tools the server serves (today
-`--preset onedrive,sharepoint,mail,teams-chat --org-mode`). To add a
+`--preset onedrive,sharepoint,mail,teams-chat --org-mode
+--enable-dynamic-registration`). To add a
 product, change the `CMD` and update the pinned tool list in
 `test/gateway-tool-list.test.ts` in the same PR.
 
@@ -130,13 +129,15 @@ The new product's list tools offer the eight OData query options Microsoft's
 spec gives nearly every list endpoint, and many Graph APIs answer some of them
 with 400. For each new tool, keep the options its reference page names and a
 live request to Graph accepts, as the header of
-`src/lib/query-option-allowlist.ts` says, and give the tool a row there and in
-`test/query-option-allowlist.test.ts`. A tool that keeps all eight needs no
-row; mail has none.
+`test/query-option-allowlist.test.ts` says, and note the page and the probe
+above the tool's row in that test. Put them in the tool's
+`queryParams` in `src/endpoints.json`, with `skiptoken` too for a tool that
+pages, and Graph's `$top` limit in `maxTop`. Give the tool a row in the test.
+A tool that keeps all eight needs no `queryParams`; mail has none.
 
 mcpo lists every tool the `CMD` serves to every AskiiMall Microsoft service,
 whatever scope the service asks for: since Teams, every Microsoft connector
-lists 84 tools. A call whose token lacks the tool's scope fails with Graph's
+lists 88 tools. A call whose token lacks the tool's scope fails with Graph's
 403; where a tenant admin approved that scope for the app, Entra puts it in
 every token of the tenant and the call works, so a OneDrive connection can
 then send mail. So a product adds its tools to every Microsoft connector; keep
@@ -147,9 +148,12 @@ not built yet.
 ## Moving the Graph spec forward
 
 `npm run generate` downloads Microsoft's Graph spec from a fixed
-`msgraph-metadata` commit (`GRAPH_SPEC_COMMIT` in
-`bin/modules/download-openapi.mjs`), so every build gets the same tools. To
-move forward, change that constant in its own commit, then run
+`msgraph-metadata` commit and checks its SHA-256 (`GRAPH_METADATA_REVISION`
+and `GRAPH_OPENAPI` in `bin/modules/download-openapi.mjs`), so every build gets
+the same tools. Upstream pins it too, so it moves forward with upstream's
+releases. Our `.dockerignore` keeps a local `openapi/` out of the image build,
+so an older copy there cannot fail the hash check. To move ahead of upstream,
+change the revision and both hashes in their own commit, then run
 `npm run generate -- --force` and `npm run verify`.
 
 ## Testing on your machine

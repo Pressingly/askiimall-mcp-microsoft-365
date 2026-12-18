@@ -6,7 +6,7 @@
  * only when the program handles it; without this the server kept taking
  * requests until SIGKILL cut every one still running, a Graph call among them.
  *
- * On the first signal the listeners close (MicrosoftGraphServer.stop()): no new
+ * On the first signal the listeners close (MicrosoftGraphServer.stop({ drain: true })): no new
  * connections, idle keep-alive connections dropped, requests in flight allowed
  * to finish. The process exits 0 when they have. A second signal exits 1 at
  * once, so a second Ctrl-C still ends a local run that is waiting on a slow call.
@@ -22,7 +22,7 @@ export interface GracefulShutdownOptions {
 }
 
 export function installGracefulShutdown(
-  server: { stop(): Promise<void> },
+  server: { stop(options: { drain: boolean }): Promise<void> },
   { signals = process, exit = (code) => process.exit(code) }: GracefulShutdownOptions = {}
 ): void {
   let stopping = false;
@@ -35,7 +35,7 @@ export function installGracefulShutdown(
     }
     stopping = true;
     logger.info(`Received ${signal}: closing listeners, finishing requests in flight`);
-    server.stop().then(
+    server.stop({ drain: true }).then(
       () => {
         logger.info('Requests in flight finished: exiting');
         exit(0);

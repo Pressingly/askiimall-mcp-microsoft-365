@@ -47,6 +47,8 @@ const OVERRIDING_ENV = [
   'MS365_MCP_EXTRA_SCOPES',
   'MS365_MCP_ORG_MODE',
   'MS365_MCP_FORCE_WORK_SCOPES',
+  'MS365_MCP_ENABLE_DCR',
+  'MS365_MCP_DISABLE_DCR',
 ];
 
 // Every OneDrive action, write, delete and sharing included. Excel's workbook
@@ -101,8 +103,10 @@ const MAIL_TOOLS = [
   'delete-mail-attachment',
   'delete-mail-folder',
   'delete-mail-message',
+  'delete-mail-message-skip-deleted-items',
   'delete-mail-rule',
   'forward-mail-message',
+  'get-mail-attachment-content',
   'get-mail-message',
   'get-mail-message-mime',
   'get-mail-tips',
@@ -119,6 +123,7 @@ const MAIL_TOOLS = [
   'list-supported-languages',
   'list-supported-time-zones',
   'move-mail-message',
+  'read-mail-text',
   'reply-all-mail-message',
   'reply-mail-message',
   'send-draft-message',
@@ -150,7 +155,7 @@ const TEAMS_TOOLS = [
   'send-chat-message',
 ];
 // download-bytes-to-file writes to the server's own disk and is hidden over HTTP.
-const HELPER_TOOLS = ['download-bytes', 'get-download-url'];
+const HELPER_TOOLS = ['download-bytes', 'get-download-url', 'get-upload-url'];
 
 function dockerInstruction(name: string): string[] | undefined {
   const line = readFileSync(DOCKERFILE, 'utf8')
@@ -279,6 +284,15 @@ describe("the image's CMD, as the server Askii runs", () => {
   // Files.Read.All stays out because that tool left the onedrive preset. The
   // gateway asks Microsoft for its service's scope, not this list (next
   // test); this list is what the server tells clients it can use.
+  // mcpo registers each AskiiMall service as an OAuth client through /register and
+  // refuses a server whose metadata has no registration_endpoint. Upstream turned
+  // Dynamic Client Registration off by default (v0.185.0), so the CMD turns it on.
+  it('turns on Dynamic Client Registration, which mcpo registers through', async () => {
+    expect(options.enableDynamicRegistration).toBe(true);
+    const metadata = await getJson(`${origin}/.well-known/oauth-authorization-server`);
+    expect(metadata.registration_endpoint).toBe(`${origin}/register`);
+  });
+
   it('advertises exactly the drive, site, mail and Teams scopes', async () => {
     const resource = await getJson(`${origin}/.well-known/oauth-protected-resource/mcp`);
     const metadata = await getJson(`${origin}/.well-known/oauth-authorization-server`);

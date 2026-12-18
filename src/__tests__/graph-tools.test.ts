@@ -1,8 +1,16 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { z } from 'zod';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 /**
  * We test executeGraphTool logic by importing it indirectly through registerGraphTools.
@@ -71,14 +79,14 @@ function makeEndpoint(overrides: Partial<any> = {}) {
     description: 'Test tool',
     requestFormat: 'json' as const,
     parameters: [
-      { name: 'filter', type: 'Query', schema: z.string().optional() },
-      { name: 'search', type: 'Query', schema: z.string().optional() },
-      { name: 'select', type: 'Query', schema: z.string().optional() },
-      { name: 'orderby', type: 'Query', schema: z.string().optional() },
-      { name: 'expand', type: 'Query', schema: z.string().optional() },
-      { name: 'count', type: 'Query', schema: z.boolean().optional() },
-      { name: 'top', type: 'Query', schema: z.number().optional() },
-      { name: 'skip', type: 'Query', schema: z.number().optional() },
+      { name: 'filter', wireName: '$filter', type: 'Query', schema: z.string().optional() },
+      { name: 'search', wireName: '$search', type: 'Query', schema: z.string().optional() },
+      { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+      { name: 'orderby', wireName: '$orderby', type: 'Query', schema: z.string().optional() },
+      { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
+      { name: 'count', wireName: '$count', type: 'Query', schema: z.boolean().optional() },
+      { name: 'top', wireName: '$top', type: 'Query', schema: z.number().optional() },
+      { name: 'skip', wireName: '$skip', type: 'Query', schema: z.number().optional() },
     ],
     response: z.any(),
     ...overrides,
@@ -157,22 +165,10 @@ function createMockServer() {
   };
   return {
     server: lowLevelServer,
-    tool: vi.fn(
-      (
-        name: string,
-        description: string,
-        schema: any,
-        annotations: any,
-        handler: (...args: any[]) => any
-      ) => {
-        tools.set(name, { description, schema, handler });
-        installDefaultToolCallHandler();
-      }
-    ),
     registerTool: vi.fn(
       (
         name: string,
-        config: { description: string; inputSchema: any },
+        config: { description: string; inputSchema: any; annotations?: Record<string, unknown> },
         handler: (...args: any[]) => any
       ) => {
         // Expose the zod object's shape so tests can keep asserting on params
@@ -348,7 +344,7 @@ describe('graph-tools', () => {
         method: 'post',
         path: '/$batch',
         alias: 'graph-batch',
-        parameters: [{ name: 'body', type: 'Body', schema: z.object({}).passthrough() }],
+        parameters: [{ name: 'body', type: 'Body', schema: z.object({}).loose() }],
       });
       const config = makeConfig({
         pathPattern: '/$batch',
@@ -554,12 +550,13 @@ describe('graph-tools', () => {
         const { registerGraphTools } = await loadModule();
         registerGraphTools(server as any, graphClient as any);
 
-        await server.tools.get('test-tool')!.handler({ fetchAllPages: true });
+        const result = await server.tools.get('test-tool')!.handler({ fetchAllPages: true });
 
         const [payload] = auditLogMock.mock.calls[0];
         expect(payload.result_count).toBe(2);
-        // Truncated at the cap: the merged body drops @odata.nextLink, so the
-        // audit event is the only place Graph-has-more survives.
+        expect(JSON.parse(result.content[0].text)['@odata.nextLink']).toBe(
+          'https://graph.microsoft.com/v1.0/me/messages?$skip=2'
+        );
         expect(payload.result_has_more).toBe(true);
         expect(payload.response_bytes).toBe(100);
       } finally {
@@ -569,6 +566,78 @@ describe('graph-tools', () => {
           process.env.MS365_MCP_MAX_PAGES = prevMaxPages;
         }
       }
+    });
+
+    it('reports result_has_more when a page is not a collection', async () => {
+      mockEndpoints.push(makeEndpoint());
+      mockEndpointsJson = [makeConfig()];
+
+      const pageThreeLink = 'https://graph.microsoft.com/v1.0/me/messages?$skip=4';
+      // Page three came back as bytes rather than a collection, which is what the client
+      // returns for a body that is not valid UTF-8 (#679). It cannot be merged; the risk
+      // is reporting the short list as the whole list.
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1' }, { id: '2' }],
+                '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/messages?$skip=2',
+              }),
+            },
+          ],
+          _meta: { http_status: 200, result_count: 2, result_has_more: true, response_bytes: 1000 },
+        },
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '3' }, { id: '4' }],
+                '@odata.nextLink': pageThreeLink,
+              }),
+            },
+          ],
+          _meta: { http_status: 200, result_count: 2, result_has_more: true, response_bytes: 900 },
+        },
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                message: 'OK!',
+                contentType: 'application/json',
+                encoding: 'base64',
+                contentLength: 9,
+                contentBytes: 'eyJ2YWx1',
+              }),
+            },
+          ],
+          _meta: { http_status: 200, response_bytes: 700 },
+        },
+      ]);
+
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+
+      const result = await server.tools.get('test-tool')!.handler({ fetchAllPages: true });
+
+      // Page one alone would satisfy a has-more check, so pin that all three were asked for.
+      expect(graphClient.graphRequest).toHaveBeenCalledTimes(3);
+
+      const body = JSON.parse(result.content[0].text);
+      expect(body.value.map((item: { id: string }) => item.id)).toEqual(['1', '2', '3', '4']);
+      // The caller reads the body, not the audit event, and needs the link to resume.
+      expect(body['@odata.nextLink']).toBe(pageThreeLink);
+
+      const [payload] = auditLogMock.mock.calls[0];
+      expect(payload.result_count).toBe(4);
+      // The unmergeable page must not read as the end of the collection.
+      expect(payload.result_has_more).toBe(true);
+      // Its bytes never reached the caller, so they are not part of the total.
+      expect(payload.response_bytes).toBe(1900);
     });
 
     it('omits the volume fields when the client supplied none', async () => {
@@ -610,7 +679,7 @@ describe('graph-tools', () => {
         method: 'post',
         path: '/me/messages',
         alias: 'create-draft-email',
-        parameters: [{ name: 'body', type: 'Body', schema: z.object({}).passthrough() }],
+        parameters: [{ name: 'body', type: 'Body', schema: z.object({}).loose() }],
       });
       const config = makeConfig({
         pathPattern: '/me/messages',
@@ -757,7 +826,7 @@ describe('graph-tools', () => {
             {
               name: 'body',
               type: 'Body',
-              schema: z.object({ message: z.object({}).passthrough() }),
+              schema: z.object({ message: z.object({}).loose() }),
             },
           ],
         })
@@ -1316,21 +1385,21 @@ describe('graph-tools', () => {
     });
 
     it.each(['list-calendar-events-delta', 'list-calendar-view-delta'])(
-      'ignores stale mixed-case top values for %s',
+      'rejects mixed-case top values before Graph dispatch for %s',
       async (alias) => {
         mockEndpoints.push(makeEndpoint({ alias }));
-        mockEndpointsJson = [makeConfig({ toolName: alias })];
+        mockEndpointsJson = [
+          makeConfig({ toolName: alias, queryParams: ['startDateTime', 'skiptoken'] }),
+        ];
         const graphClient = createMockGraphClient();
         const server = createMockServer();
         const { registerGraphTools } = await loadModule();
         registerGraphTools(server as any, graphClient as any);
         for (const key of ['top', '$top', 'TOP', '$TOP', '$Top']) {
-          await server.tools.get(alias)!.handler({ [key]: 10 });
+          const result = await server.tools.get(alias)!.handler({ [key]: 10 });
+          expect(result.isError).toBe(true);
         }
-        expect(graphClient.graphRequest).toHaveBeenCalledTimes(5);
-        for (const call of graphClient.graphRequest.mock.calls) {
-          expect(JSON.stringify(call)).not.toContain('$top');
-        }
+        expect(graphClient.graphRequest).not.toHaveBeenCalled();
       }
     );
 
@@ -1338,7 +1407,7 @@ describe('graph-tools', () => {
       'rejects unsupported query options before Graph dispatch for %s',
       async (alias) => {
         mockEndpoints.push(makeEndpoint({ alias }));
-        mockEndpointsJson = [makeConfig({ toolName: alias })];
+        mockEndpointsJson = [makeConfig({ toolName: alias, queryParams: [] })];
         const graphClient = createMockGraphClient();
         const server = createMockServer();
         const { registerGraphTools } = await loadModule();
@@ -1354,7 +1423,7 @@ describe('graph-tools', () => {
 
     it('rejects oversized chat pages before Graph dispatch, including dollar-prefixed input', async () => {
       mockEndpoints.push(makeEndpoint({ alias: 'list-chats' }));
-      mockEndpointsJson = [makeConfig({ toolName: 'list-chats' })];
+      mockEndpointsJson = [makeConfig({ toolName: 'list-chats', maxTop: 50 })];
       const graphClient = createMockGraphClient();
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
@@ -1367,7 +1436,7 @@ describe('graph-tools', () => {
     });
 
     it('sends a calendar field array as comma-separated text in one Graph request', async () => {
-      const alias = 'list-calendar-events-delta';
+      const alias = 'list-calendar-events';
       mockEndpoints.push(makeEndpoint({ alias }));
       mockEndpointsJson = [makeConfig({ toolName: alias })];
       const graphClient = createMockGraphClient();
@@ -1410,8 +1479,8 @@ describe('graph-tools', () => {
         alias: 'get-thing',
         path: '/me/thing',
         parameters: [
-          { name: 'select', type: 'Query', schema: z.string().optional() },
-          { name: 'expand', type: 'Query', schema: z.string().optional() },
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+          { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
         ],
       });
 
@@ -1434,8 +1503,8 @@ describe('graph-tools', () => {
     });
 
     it('keeps skiptoken on delta tools that have $top stripped', async () => {
-      // list-calendar-events-delta pages via cursor but is in TOP_UNSUPPORTED_DELTA_TOOLS,
-      // so a $top-only test would strip the cursor from an endpoint that needs it.
+      // list-calendar-events-delta pages via cursor but supports none of the collection
+      // options, so guessing from the schema alone would strip the cursor it needs.
       const endpoint = makeEndpoint({
         alias: 'list-calendar-events-delta',
         path: '/me/calendarView/delta',
@@ -1445,6 +1514,7 @@ describe('graph-tools', () => {
         makeConfig({
           toolName: 'list-calendar-events-delta',
           pathPattern: '/me/calendarView/delta',
+          queryParams: ['startDateTime', 'skiptoken'],
         })
       );
 
@@ -1606,6 +1676,171 @@ describe('graph-tools', () => {
       expect(path).toContain('$filter=');
       expect(path).toContain('$top=5');
       expect(path).toContain('$skiptoken=tok');
+    });
+
+    it('points a deltaToken tool at token when skiptoken gets a token= link', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'drive-delta', path: '/me/drive/delta()' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'drive-delta', pathPattern: '/me/drive/delta()', deltaToken: true }),
+      ];
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+
+      const result = await server.tools.get('drive-delta')!.handler({
+        skiptoken: 'https://graph.microsoft.com/v1.0/me/drive/delta?token=abc',
+      });
+
+      const payload = JSON.parse(result.content[0].text);
+      expect(payload.error).toBe('invalid_skiptoken');
+      expect(payload.message).toContain('pass that link as token');
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---- 2a2. token= delta paging ----
+  describe('delta token', () => {
+    const deltaEndpoint = () =>
+      makeEndpoint({
+        alias: 'items-delta',
+        path: '/sites/:siteId/lists/:listId/items/delta()',
+        parameters: [
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+          { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
+          { name: 'top', wireName: '$top', type: 'Query', schema: z.number().optional() },
+        ],
+      });
+
+    const register = async (deltaToken: boolean | undefined) => {
+      mockEndpoints.push(deltaEndpoint());
+      mockEndpointsJson = [
+        makeConfig({
+          toolName: 'items-delta',
+          pathPattern: '/sites/{site-id}/lists/{list-id}/items/delta()',
+          queryParams: ['select', 'expand', 'top'],
+          ...(deltaToken === undefined ? {} : { deltaToken }),
+        }),
+      ];
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+      return { server, graphClient };
+    };
+
+    const callForResult = async (args: Record<string, unknown>) => {
+      const { server, graphClient } = await register(true);
+      const result = await server.tools.get('items-delta')!.handler({
+        siteId: 's1',
+        listId: 'l1',
+        ...args,
+      });
+      return { result, graphClient };
+    };
+
+    /** The request path the tool sent to Graph. */
+    const callWith = async (args: Record<string, unknown>) => {
+      const { result, graphClient } = await callForResult(args);
+      expect(result.isError).not.toBe(true);
+      return graphClient.graphRequest.mock.calls[0][0] as string;
+    };
+
+    it('advertises token on a deltaToken tool', async () => {
+      const { server } = await register(true);
+      expect(server.tools.get('items-delta')!.schema.token).toBeDefined();
+    });
+
+    it.each([undefined, false])('omits token when deltaToken is %s', async (flag) => {
+      const { server } = await register(flag);
+      expect(server.tools.get('items-delta')!.schema.token).toBeUndefined();
+    });
+
+    it('shows token in discovery mode only on a deltaToken tool', async () => {
+      const { describeToolSchema } = await import('../lib/tool-schema.js');
+      const names = (deltaToken?: boolean) =>
+        describeToolSchema(deltaEndpoint() as any, {
+          queryParams: ['select', 'expand', 'top'],
+          deltaToken,
+        }).parameters.map((p) => p.name);
+      expect(names(true)).toContain('token');
+      expect(names()).not.toContain('token');
+    });
+
+    it('sends a bare token as token=', async () => {
+      const path = await callWith({ token: 'abc123' });
+      expect(path).toBe('/sites/s1/lists/l1/items/delta()?token=abc123');
+    });
+
+    it('sends latest as token=latest', async () => {
+      const path = await callWith({ token: 'latest' });
+      expect(path).toContain('?token=latest');
+    });
+
+    it('reads the token out of a whole @odata.deltaLink', async () => {
+      const path = await callWith({
+        token:
+          'https://graph.microsoft.com/v1.0/sites/s1/lists/l1/items/delta?token=MzslMjM0OyUyMzE7Mw',
+      });
+      expect(path).toBe('/sites/s1/lists/l1/items/delta()?token=MzslMjM0OyUyMzE7Mw');
+    });
+
+    it('reads the token out of a @odata.nextLink with params after it', async () => {
+      const path = await callWith({
+        token: 'https://graph.microsoft.com/v1.0/sites/s1/lists/l1/items/delta?token=tok1&$top=5',
+        top: 5,
+      });
+      expect(path).toContain('token=tok1');
+      expect(path).not.toContain('tok1%26');
+      expect(path).not.toContain('graph.microsoft.com');
+    });
+
+    it.each([
+      ['token=tok1', 'tok1'],
+      ["https://graph.microsoft.com/v1.0/me/drive/root/delta(token='tok1')", 'tok1'],
+      ["https://graph.microsoft.com/v1.0/me/drive/root/delta?(token='tok1')", 'tok1'],
+      ['https://graph.microsoft.com/v1.0/me/drive/delta(token=tok1)', 'tok1'],
+    ])('reads the token out of %s', async (value, expected) => {
+      const path = await callWith({ token: value });
+      expect(path).toContain(`?token=${expected}`);
+      expect(path).not.toContain("'");
+    });
+
+    it('percent-decodes a token copied out of a link once, so it is not encoded twice', async () => {
+      const path = await callWith({
+        token: 'https://graph.microsoft.com/v1.0/sites/delta?token=a%2Bb%3D%3D',
+      });
+      expect(path).toContain('token=a%2Bb%3D%3D');
+      expect(path).not.toContain('%25');
+    });
+
+    it('does not read a $deltatoken or $skiptoken as token=', async () => {
+      const path = await callWith({
+        token: 'https://graph.microsoft.com/v1.0/sites/delta?$deltatoken=dt1',
+      });
+      expect(path).toContain('$deltatoken=dt1');
+      expect(path).not.toContain('?token=');
+    });
+
+    it.each(['', '   '])('sends no token when blank (%j)', async (blank) => {
+      const path = await callWith({ token: blank });
+      expect(path).not.toContain('token');
+    });
+
+    it.each([
+      'https://graph.microsoft.com/v1.0/sites/s1/lists/l1/items/delta?$top=5',
+      'https://graph.microsoft.com/v1.0/sites/s1/lists/l1/items/delta?token=&$top=5',
+    ])('refuses a link with no token to resume from: %s', async (link) => {
+      const { result, graphClient } = await callForResult({ token: link });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toBe('invalid_delta_token');
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+    });
+
+    it('drops token on a tool without deltaToken', async () => {
+      const { server, graphClient } = await register(undefined);
+      await server.tools.get('items-delta')!.handler({ siteId: 's1', listId: 'l1', token: 'x' });
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('token');
     });
   });
 
@@ -2395,7 +2630,7 @@ describe('graph-tools', () => {
         path: '/me/messages/:messageId',
         parameters: [
           { name: 'messageId', type: 'Path', schema: z.string() },
-          { name: 'select', type: 'Query', schema: z.string().optional() },
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
         ],
       });
       const config = makeConfig({
@@ -2702,6 +2937,33 @@ describe('graph-tools', () => {
       // the Content-Type Graph reports (application/msword is not on the allowlist).
       expect(options.forceBinary).toBe(true);
       expect(options.rawResponse).toBe(true);
+      expect(options.blobOutput).toBeUndefined();
+      expect(options.maxBytes).toBeUndefined();
+    });
+
+    it('asks for a capped blob resource when blob output is on', async () => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+      process.env.MS365_MCP_BLOB_OUTPUT = 'true';
+      process.env.MS365_MCP_BLOB_MAX_BYTES = '1234';
+      try {
+        const graphClient = { graphRequest: vi.fn().mockResolvedValue({ content: [] }) };
+        const server = createMockServer();
+        const { registerGraphTools } = await loadModule();
+        registerGraphTools(server as any, graphClient as any);
+
+        await server.tools
+          .get('download-bytes')!
+          .handler({ target: '/me/messages/m1/attachments/a1/$value', fileName: 'drawing.pdf' });
+
+        const [, options] = graphClient.graphRequest.mock.calls[0];
+        expect(options.forceBinary).toBe(true);
+        expect(options.maxBytes).toBe(1234);
+        expect(options.blobOutput).toEqual({ fileName: 'drawing.pdf' });
+      } finally {
+        delete process.env.MS365_MCP_BLOB_OUTPUT;
+        delete process.env.MS365_MCP_BLOB_MAX_BYTES;
+      }
     });
 
     it('rejects absolute URLs (Graph paths only)', async () => {
@@ -2897,16 +3159,11 @@ describe('graph-tools', () => {
       };
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
-      registerGraphTools(
-        server as any,
-        graphClient as any,
-        false,
-        undefined,
-        false,
-        authManager as any,
-        true,
-        ['user1@domain.com', 'user2@domain.com']
-      );
+      registerGraphTools(server as any, graphClient as any, {
+        authManager: authManager as any,
+        multiAccount: true,
+        accountNames: ['user1@domain.com', 'user2@domain.com'],
+      });
 
       const outputPath = join(tmpDir, 'invoice.pdf');
       const result = await server.tools.get('download-bytes-to-file')!.handler({
@@ -2938,20 +3195,181 @@ describe('graph-tools', () => {
 
       const httpServer = createMockServer();
       // httpMode is the 10th positional arg.
-      registerGraphTools(
-        httpServer as any,
-        {} as any,
-        false,
-        undefined,
-        false,
-        undefined,
-        false,
-        [],
-        undefined,
-        true
-      );
+      registerGraphTools(httpServer as any, {} as any, { httpMode: true });
       expect(httpServer.tools.has('download-bytes-to-file')).toBe(false);
       expect(httpServer.tools.has('download-bytes')).toBe(true);
+    });
+  });
+
+  // ---- 9a2. upload-attachment-from-file utility tool ----
+  describe('upload-attachment-from-file', () => {
+    const TOOL = 'upload-attachment-from-file';
+    const TARGET = '/me/events/evt1/attachments';
+    let tmpDir: string;
+    let allowed: string;
+
+    beforeEach(() => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+      tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'uaff-')));
+      allowed = join(tmpDir, 'allowed');
+      mkdirSync(allowed);
+      process.env.MS365_MCP_UPLOAD_DIRS = allowed;
+    });
+
+    afterEach(() => {
+      delete process.env.MS365_MCP_UPLOAD_DIRS;
+      vi.unstubAllGlobals();
+      rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    async function register(graphClient: unknown, options?: Record<string, unknown>) {
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, options as any);
+      return server;
+    }
+
+    it('is not registered unless MS365_MCP_UPLOAD_DIRS is set', async () => {
+      delete process.env.MS365_MCP_UPLOAD_DIRS;
+      const server = await register({});
+      expect(server.tools.has(TOOL)).toBe(false);
+      expect(server.tools.has('download-bytes-to-file')).toBe(true);
+    });
+
+    it('is not registered in read-only mode or over HTTP', async () => {
+      expect((await register({}, { readOnly: true })).tools.has(TOOL)).toBe(false);
+      expect((await register({}, { httpMode: true })).tools.has(TOOL)).toBe(false);
+    });
+
+    it('attaches a small file inline, named after the file', async () => {
+      const bytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0xff]);
+      writeFileSync(join(allowed, 'invitation.pdf'), bytes);
+      const graphClient = { makeRequest: vi.fn().mockResolvedValue({ id: 'att1' }) };
+      const server = await register(graphClient);
+
+      const result = await server.tools
+        .get(TOOL)!
+        .handler({ target: TARGET, filePath: join(allowed, 'invitation.pdf') });
+
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        name: 'invitation.pdf',
+        size: bytes.length,
+        id: 'att1',
+      });
+      expect(graphClient.makeRequest).toHaveBeenCalledTimes(1);
+      const [reqPath, options] = graphClient.makeRequest.mock.calls[0];
+      expect(reqPath).toBe(TARGET);
+      expect(options.method).toBe('POST');
+      expect(JSON.parse(options.body)).toEqual({
+        '@odata.type': '#microsoft.graph.fileAttachment',
+        name: 'invitation.pdf',
+        contentType: 'application/octet-stream',
+        contentBytes: bytes.toString('base64'),
+      });
+      expect(auditLogMock).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'tool.call', tool: TOOL, status: 'success' })
+      );
+    });
+
+    it('uses the given name and content type', async () => {
+      writeFileSync(join(allowed, 'scan-0042.bin'), 'x');
+      const graphClient = { makeRequest: vi.fn().mockResolvedValue({ id: 'att1' }) };
+      const server = await register(graphClient);
+
+      await server.tools.get(TOOL)!.handler({
+        target: '/me/messages/msg1/attachments',
+        filePath: join(allowed, 'scan-0042.bin'),
+        name: 'flyer.pdf',
+        contentType: 'application/pdf',
+      });
+
+      const body = JSON.parse(graphClient.makeRequest.mock.calls[0][1].body);
+      expect(body.name).toBe('flyer.pdf');
+      expect(body.contentType).toBe('application/pdf');
+    });
+
+    it('sends a file of 3 MB or more through an upload session in chunks', async () => {
+      const size = 4 * 1024 * 1024 + 123;
+      const bytes = Buffer.alloc(size, 7);
+      writeFileSync(join(allowed, 'big.bin'), bytes);
+      const graphClient = {
+        makeRequest: vi.fn().mockResolvedValue({ uploadUrl: 'https://upload.example/session' }),
+      };
+      const ranges: string[] = [];
+      let uploaded = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async (_url: string, init: { headers: Record<string, string>; body: ArrayBuffer }) => {
+            ranges.push(init.headers['Content-Range']);
+            uploaded += init.body.byteLength;
+            return new Response(null, { status: uploaded === size ? 201 : 200 });
+          }
+        )
+      );
+      const server = await register(graphClient);
+
+      const result = await server.tools
+        .get(TOOL)!
+        .handler({ target: TARGET, filePath: join(allowed, 'big.bin') });
+
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0].text)).toEqual({ name: 'big.bin', size });
+      const [reqPath, options] = graphClient.makeRequest.mock.calls[0];
+      expect(reqPath).toBe(`${TARGET}/createUploadSession`);
+      expect(JSON.parse(options.body).AttachmentItem).toMatchObject({ name: 'big.bin', size });
+      const chunk = 320 * 1024 * 12;
+      expect(ranges).toEqual([
+        `bytes 0-${chunk - 1}/${size}`,
+        `bytes ${chunk}-${size - 1}/${size}`,
+      ]);
+      expect(uploaded).toBe(size);
+    });
+
+    it('refuses a file outside the allowed directories, also through a symlink', async () => {
+      writeFileSync(join(tmpDir, 'secret.txt'), 'secret');
+      symlinkSync(join(tmpDir, 'secret.txt'), join(allowed, 'link.txt'));
+      const graphClient = { makeRequest: vi.fn() };
+      const server = await register(graphClient);
+
+      for (const filePath of [join(tmpDir, 'secret.txt'), join(allowed, 'link.txt')]) {
+        const result = await server.tools.get(TOOL)!.handler({ target: TARGET, filePath });
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).error).toMatch(/does not exist or is outside/);
+      }
+      expect(graphClient.makeRequest).not.toHaveBeenCalled();
+    });
+
+    it('refuses an empty file and a target that is not an attachments collection', async () => {
+      writeFileSync(join(allowed, 'empty.txt'), '');
+      writeFileSync(join(allowed, 'a.txt'), 'a');
+      const graphClient = { makeRequest: vi.fn() };
+      const server = await register(graphClient);
+      const call = async (args: Record<string, unknown>) =>
+        JSON.parse((await server.tools.get(TOOL)!.handler(args)).content[0].text).error;
+
+      expect(await call({ target: TARGET, filePath: join(allowed, 'empty.txt') })).toMatch(
+        /file is empty/
+      );
+      expect(
+        await call({ target: '/me/drive/root:/a.txt:/content', filePath: join(allowed, 'a.txt') })
+      ).toMatch(/attachments collection/);
+      expect(graphClient.makeRequest).not.toHaveBeenCalled();
+    });
+
+    it('answers a Graph failure as a tool error', async () => {
+      writeFileSync(join(allowed, 'a.txt'), 'a');
+      const graphClient = { makeRequest: vi.fn().mockRejectedValue(new Error('Graph said no')) };
+      const server = await register(graphClient);
+
+      const result = await server.tools
+        .get(TOOL)!
+        .handler({ target: TARGET, filePath: join(allowed, 'a.txt') });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toBe('Graph said no');
     });
   });
 
@@ -3383,16 +3801,11 @@ describe('graph-tools', () => {
       };
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
-      registerGraphTools(
-        server as any,
-        graphClient as any,
-        false,
-        undefined,
-        false,
-        authManager as any,
-        true,
-        ['user1@domain.com', 'user2@domain.com']
-      );
+      registerGraphTools(server as any, graphClient as any, {
+        authManager: authManager as any,
+        multiAccount: true,
+        accountNames: ['user1@domain.com', 'user2@domain.com'],
+      });
       const { requestContext } = await import('../request-context.js');
 
       const tool = server.tools.get('get-download-url');
@@ -3447,17 +3860,9 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
-      registerGraphTools(
-        server as any,
-        createMockGraphClient() as any,
-        false,
-        undefined,
-        false,
-        undefined,
-        false,
-        [],
-        'Mail.Read'
-      );
+      registerGraphTools(server as any, createMockGraphClient() as any, {
+        allowedScopes: 'Mail.Read',
+      });
 
       expect(server.tools.has('list-mail-messages')).toBe(true);
       expect(server.tools.has('list-calendar-events')).toBe(false);
@@ -3485,17 +3890,9 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
-      registerGraphTools(
-        server as any,
-        createMockGraphClient() as any,
-        false,
-        undefined,
-        false,
-        undefined,
-        false,
-        [],
-        'Mail.Read'
-      );
+      registerGraphTools(server as any, createMockGraphClient() as any, {
+        allowedScopes: 'Mail.Read',
+      });
       const handler = server.server._requestHandlers.get('tools/call');
 
       await expect(
@@ -3509,7 +3906,17 @@ describe('graph-tools', () => {
           },
           {}
         )
-      ).rejects.toThrow(/not found/);
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: expect.stringMatching(
+              /^Tool get-drive-item is not available in this server configuration: .*Files\.Read/
+            ),
+          },
+        ],
+      });
 
       expect(auditLogMock).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -3560,17 +3967,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        undefined,
-        'Mail.Read'
-      );
+      registerDiscoveryTools(server as any, {} as any, { allowedScopes: 'Mail.Read' });
 
       const result = await server.tools.get('search-tools')!.handler({ limit: 50 });
       const found = JSON.parse(result.content[0].text).tools.map((t: any) => t.name);
@@ -3600,17 +3997,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        undefined,
-        'Mail.Read'
-      );
+      registerDiscoveryTools(server as any, {} as any, { allowedScopes: 'Mail.Read' });
 
       const result = await server.tools.get('execute-tool')!.handler({
         tool_name: 'get-drive-item',
@@ -3656,17 +4043,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        undefined,
-        'Mail.Read'
-      );
+      registerDiscoveryTools(server as any, {} as any, { allowedScopes: 'Mail.Read' });
       const handler = server.server._requestHandlers.get('tools/call');
 
       await expect(
@@ -3680,7 +4057,17 @@ describe('graph-tools', () => {
           },
           {}
         )
-      ).rejects.toThrow(/not found/);
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: expect.stringMatching(
+              /^Tool get-drive-item is not available in this server configuration: .*Files\.Read/
+            ),
+          },
+        ],
+      });
 
       expect(auditLogMock).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -3786,6 +4173,75 @@ describe('graph-tools', () => {
       const payload = JSON.parse(result.content[0].text);
       expect(payload.error).toMatch(/not found/i);
     });
+
+    // Normal registration types fetchAllPages as a boolean, but execute-tool takes any
+    // value, and a string "true" used to read as off: one page came back as the list (#893)
+    it('execute-tool refuses a string fetchAllPages instead of reading one page', async () => {
+      mockEndpoints.push(makeEndpoint());
+      mockEndpointsJson = [makeConfig()];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1' }],
+                '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/messages?$skip=1',
+              }),
+            },
+          ],
+        },
+        { content: [{ type: 'text', text: JSON.stringify({ value: [{ id: '2' }] }) }] },
+      ]);
+      const server = createMockServer();
+      const { registerDiscoveryTools } = await loadModule();
+      registerDiscoveryTools(server as any, graphClient as any);
+      const execute = server.tools.get('execute-tool')!.handler;
+
+      const refused = await execute({
+        tool_name: 'test-tool',
+        parameters: { fetchAllPages: 'true' },
+      });
+      expect(refused.isError).toBe(true);
+      expect(JSON.parse(refused.content[0].text)).toMatchObject({
+        error: 'invalid_query_parameter',
+        parameter: 'fetchAllPages',
+      });
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+
+      const merged = await execute({ tool_name: 'test-tool', parameters: { fetchAllPages: true } });
+      expect(JSON.parse(merged.content[0].text).value).toEqual([{ id: '1' }, { id: '2' }]);
+    });
+
+    // confirm belongs to destructive tools and expandExtendedProperties to calendar ones, so
+    // on this GET they stay with the parameter loop, which has always skipped them
+    it('execute-tool checks only the on/off controls the tool takes', async () => {
+      mockEndpoints.push(makeEndpoint());
+      mockEndpointsJson = [makeConfig()];
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerDiscoveryTools } = await loadModule();
+      registerDiscoveryTools(server as any, graphClient as any);
+      const execute = server.tools.get('execute-tool')!.handler;
+
+      const headers = await execute({
+        tool_name: 'test-tool',
+        parameters: { includeHeaders: 'true' },
+      });
+      expect(JSON.parse(headers.content[0].text)).toMatchObject({ parameter: 'includeHeaders' });
+
+      const passed = await execute({
+        tool_name: 'test-tool',
+        parameters: {
+          confirm: 'yes',
+          expandExtendedProperties: 'true',
+          fetchAllPages: '',
+          excludeResponse: null,
+        },
+      });
+      expect(passed.isError).toBeFalsy();
+      expect(graphClient.graphRequest).toHaveBeenCalledTimes(1);
+    });
   });
 
   // ---- 11. Discovery mode respects --enabled-tools ----
@@ -3814,7 +4270,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(server as any, {} as any, false, false, undefined, false, [], 'mail');
+      registerDiscoveryTools(server as any, {} as any, { enabledTools: 'mail' });
 
       const result = await server.tools.get('search-tools')!.handler({ limit: 50 });
       const found = JSON.parse(result.content[0].text).tools.map((t: any) => t.name);
@@ -3853,16 +4309,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        '^list-mail-messages$'
-      );
+      registerDiscoveryTools(server as any, {} as any, { enabledTools: '^list-mail-messages$' });
 
       const result = await server.tools.get('execute-tool')!.handler({
         tool_name: 'get-drive-item',
@@ -3891,16 +4338,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        '^download-bytes$'
-      );
+      registerDiscoveryTools(server as any, {} as any, { enabledTools: '^download-bytes$' });
 
       const result = await server.tools.get('search-tools')!.handler({ limit: 50 });
       const found = JSON.parse(result.content[0].text).tools.map((t: any) => t.name);
@@ -3914,16 +4352,7 @@ describe('graph-tools', () => {
 
       const server = createMockServer();
       const { registerDiscoveryTools } = await loadModule();
-      registerDiscoveryTools(
-        server as any,
-        {} as any,
-        false,
-        false,
-        undefined,
-        false,
-        [],
-        '[invalid'
-      );
+      registerDiscoveryTools(server as any, {} as any, { enabledTools: '[invalid' });
 
       const result = await server.tools.get('search-tools')!.handler({ limit: 50 });
       const found = JSON.parse(result.content[0].text).tools.map((t: any) => t.name);
@@ -3932,20 +4361,52 @@ describe('graph-tools', () => {
     });
   });
 
-  // ---- 12. Read-only mode filters utility tools without readOnlyHint ----
+  // ---- 12. Read-only mode filters write utility tools ----
   describe('utility tools in read-only mode', () => {
-    it('skips utility tools whose readOnlyHint is not true', async () => {
+    it('keeps read-only utility tools and skips write ones', async () => {
       mockEndpoints.length = 0;
       mockEndpointsJson = [];
 
       const server = createMockServer();
       const { registerGraphTools } = await loadModule();
-      registerGraphTools(server as any, {} as any, true);
+      registerGraphTools(server as any, {} as any, { readOnly: true });
 
-      // Both built-in utility tools (download-bytes, parse-teams-url) have
-      // readOnlyHint: true so they should be present.
       expect(server.tools.has('download-bytes')).toBe(true);
       expect(server.tools.has('parse-teams-url')).toBe(true);
+      expect(server.tools.has('get-upload-url')).toBe(false);
+    });
+
+    it('keeps download-bytes-to-file, but tells clients it writes files', async () => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, {} as any, { readOnly: true });
+
+      const call = server.registerTool.mock.calls.find((c) => c[0] === 'download-bytes-to-file');
+      expect(call?.[1].annotations).toEqual({
+        title: 'download-bytes-to-file',
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: true,
+      });
+    });
+  });
+
+  describe('utility tool annotations', () => {
+    it('sends destructiveHint only for download-bytes-to-file', async () => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, {} as any, {});
+
+      const withHint = server.registerTool.mock.calls
+        .filter((c) => 'destructiveHint' in (c[1].annotations ?? {}))
+        .map((c) => c[0]);
+      expect(withHint).toEqual(['download-bytes-to-file']);
     });
   });
 
@@ -4246,6 +4707,451 @@ describe('graph-tools', () => {
       });
     });
 
+    it('restricts list-users selects and responses to the configured user fields', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [
+                  { id: '1', displayName: 'Carlos', mail: 'carlos@example.com', jobTitle: 'CEO' },
+                ],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, {
+        userFields: 'id,displayName,mail',
+      });
+
+      const result = await server.tools.get('list-users')!.handler({
+        select: 'id,displayName,mail,jobTitle',
+      });
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).toContain('$select=id,displayName,mail');
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('jobTitle');
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+        mail: 'carlos@example.com',
+      });
+    });
+
+    it('adds the configured fields when list-users is called without select', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      const result = await server.tools.get('list-users')!.handler({});
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).toContain('$select=id,displayName');
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+      });
+    });
+
+    it('blocks expanded user data outside the list-users field boundary', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [
+                  {
+                    id: '1',
+                    displayName: 'Carlos',
+                    manager: { displayName: 'Manager', jobTitle: 'CEO' },
+                  },
+                ],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      const result = await server.tools.get('list-users')!.handler({
+        select: 'id,displayName',
+        expand: 'manager($select=displayName,jobTitle)',
+      });
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('$expand');
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+      });
+    });
+
+    async function runListUsers(
+      userFields: string,
+      args: Record<string, unknown>,
+      graphBody: unknown
+    ) {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const graphClient = createMockGraphClient([
+        { content: [{ type: 'text', text: JSON.stringify(graphBody) }] },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields });
+      const result = await server.tools.get('list-users')!.handler(args);
+      return { result, graphClient };
+    }
+
+    // The intersection is empty, so the fallback asks Graph for the whole allowlist. The
+    // projection has to use that same list, or it degrades to a no-op that ships whatever
+    // else Graph decided to include.
+    it('still projects when the requested fields are all disallowed', async () => {
+      const { result, graphClient } = await runListUsers(
+        'id,displayName',
+        { select: 'jobTitle,employeeId' },
+        { value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }] }
+      );
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).toContain('$select=id,displayName');
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+      });
+    });
+
+    // id is kept implicitly on the ordinary $select path, but here the allowlist is the
+    // whole promise: a field the operator did not list must not come back.
+    it('drops id when the allowlist does not name it', async () => {
+      const { result } = await runListUsers(
+        'displayName',
+        {},
+        { value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }] }
+      );
+
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({ displayName: 'Carlos' });
+    });
+
+    it('keeps the pagination envelope while enforcing the boundary', async () => {
+      const { result } = await runListUsers(
+        'displayName',
+        {},
+        {
+          '@odata.nextLink': 'https://graph/next',
+          value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }],
+        }
+      );
+
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        '@odata.nextLink': 'https://graph/next',
+        value: [{ displayName: 'Carlos' }],
+      });
+    });
+
+    // The ordinary path returns the body untrimmed when none of the selected fields show
+    // up, to protect against a typo. Under the boundary that would hand back everything.
+    it('fails closed when Graph returns none of the allowlisted fields', async () => {
+      const { result } = await runListUsers(
+        'displayName',
+        {},
+        { value: [{ id: '1', jobTitle: 'CEO', employeeId: 'E-1' }] }
+      );
+
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({});
+    });
+
+    it('refuses to register with an allowlist that names no fields', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+
+      expect(() =>
+        registerGraphTools(server as any, createMockGraphClient() as any, { userFields: ' , ,' })
+      ).toThrow(/names no fields/);
+    });
+
+    // execute-tool reaches the same Graph path by a different route, so the boundary has
+    // to be asserted there too rather than inferred from the registerGraphTools tests.
+    it('enforces the boundary through discovery mode execute-tool', async () => {
+      mockEndpoints.push(makeEndpoint({ alias: 'list-users', path: '/users' }));
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'list-users', pathPattern: '/users', scopes: ['User.Read.All'] }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerDiscoveryTools } = await loadModule();
+      registerDiscoveryTools(server as any, graphClient as any, {
+        userFields: 'id,displayName',
+      });
+
+      const result = await server.tools.get('execute-tool')!.handler({
+        tool_name: 'list-users',
+        parameters: { select: 'id,displayName,jobTitle' },
+      });
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).toContain('$select=id,displayName');
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('jobTitle');
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+      });
+    });
+
+    // manager and directReports return other people's displayName, mail and jobTitle, so
+    // omitting $select on either used to hand back everything the allowlist excluded.
+    it('projects a directory navigation that returns user profile data', async () => {
+      mockEndpoints.push(
+        makeEndpoint({ alias: 'get-user-manager', path: '/users/:userId/manager' })
+      );
+      mockEndpointsJson = [
+        makeConfig({
+          toolName: 'get-user-manager',
+          pathPattern: '/users/{user-id}/manager',
+          scopes: ['User.Read.All'],
+        }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                id: 'm1',
+                displayName: 'Manager',
+                mail: 'manager@example.com',
+                jobTitle: 'CEO',
+                employeeId: 'E-9',
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, {
+        userFields: 'id,displayName,mail',
+      });
+
+      const result = await server.tools.get('get-user-manager')!.handler({ userId: 'abc' });
+
+      // directoryObject needs an OData cast before Graph will $select a user-only
+      // property, so the request is left alone and the response carries the boundary.
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('$select');
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        id: 'm1',
+        displayName: 'Manager',
+        mail: 'manager@example.com',
+      });
+    });
+
+    it('projects group members, which carry the same profile fields', async () => {
+      mockEndpoints.push(
+        makeEndpoint({ alias: 'list-group-members', path: '/groups/:groupId/members' })
+      );
+      mockEndpointsJson = [
+        makeConfig({
+          toolName: 'list-group-members',
+          pathPattern: '/groups/{group-id}/members',
+          scopes: ['GroupMember.Read.All'],
+        }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1', displayName: 'Carlos', jobTitle: 'CEO' }],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      const result = await server.tools.get('list-group-members')!.handler({ groupId: 'g1' });
+
+      expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+        id: '1',
+        displayName: 'Carlos',
+      });
+    });
+
+    it.each([
+      { alias: 'get-current-user', path: '/me', pathPattern: '/me', args: {} },
+      {
+        alias: 'get-group',
+        path: '/groups/:groupId',
+        pathPattern: '/groups/{group-id}',
+        args: { groupId: 'g1' },
+      },
+    ])('strips $expand from $alias while the field policy is active', async (endpoint) => {
+      mockEndpoints.push(makeEndpoint({ alias: endpoint.alias, path: endpoint.path }));
+      mockEndpointsJson = [
+        makeConfig({
+          toolName: endpoint.alias,
+          pathPattern: endpoint.pathPattern,
+          scopes: ['User.Read.All'],
+        }),
+      ];
+      const graphClient = createMockGraphClient([
+        { content: [{ type: 'text', text: JSON.stringify({ id: '1' }) }] },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      await server.tools.get(endpoint.alias)!.handler({
+        ...endpoint.args,
+        expand: 'manager($select=displayName,jobTitle)',
+      });
+
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('$expand');
+    });
+
+    // graph-batch forwards subrequest URLs verbatim, so /users?$select=employeeId reached
+    // Graph without ever touching list-users.
+    it('restricts a graph-batch subrequest that reads the users surface', async () => {
+      mockEndpoints.push(
+        makeEndpoint({
+          alias: 'graph-batch',
+          method: 'post',
+          path: '/$batch',
+          parameters: [{ name: 'body', type: 'Body', schema: z.any() }],
+        })
+      );
+      mockEndpointsJson = [
+        makeConfig({ toolName: 'graph-batch', pathPattern: '/$batch', method: 'post' }),
+      ];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                responses: [
+                  {
+                    id: '1',
+                    status: 200,
+                    body: {
+                      value: [{ id: '1', displayName: 'Carlos', employeeId: 'E-1' }],
+                    },
+                  },
+                  { id: '2', status: 200, body: { id: 'm1', subject: 'Keep me' } },
+                  { id: '3', status: 200, body: { id: 'g1', displayName: 'Team' } },
+                ],
+              }),
+            },
+          ],
+        },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      const result = await server.tools.get('graph-batch')!.handler({
+        body: {
+          requests: [
+            { id: '1', method: 'GET', url: '/users?$select=id,displayName,employeeId' },
+            { id: '2', method: 'GET', url: '/me/messages/m1?$select=id,subject' },
+            { id: '3', method: 'GET', url: '/groups/g1?$expand=members($select=mail)' },
+          ],
+        },
+      });
+
+      const sentBody = JSON.parse(graphClient.graphRequest.mock.calls[0][1].body);
+      expect(sentBody.requests[0].url).toBe('/users?$select=id,displayName');
+      // A subrequest that is not a profile read has to pass through untouched.
+      expect(sentBody.requests[1].url).toBe('/me/messages/m1?$select=id,subject');
+      expect(sentBody.requests[2].url).toBe('/groups/g1');
+
+      const responses = JSON.parse(result.content[0].text).responses;
+      expect(responses[0].body.value[0]).toEqual({ id: '1', displayName: 'Carlos' });
+      expect(responses[1].body).toEqual({ id: 'm1', subject: 'Keep me' });
+    });
+
+    // download-bytes returns the response verbatim, so there is no projection step to
+    // enforce the allowlist in; it has to refuse instead.
+    it('refuses a byte-passthrough read of the users surface', async () => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      const result = await server.tools.get('download-bytes')!.handler({
+        target: '/users?$select=employeeId',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toBe('user_fields_restricted');
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+    });
+
+    it('still allows byte reads below a user, such as a profile photo', async () => {
+      mockEndpoints.length = 0;
+      mockEndpointsJson = [];
+      const graphClient = createMockGraphClient([
+        { content: [{ type: 'text', text: JSON.stringify({ message: 'OK!' }) }] },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any, { userFields: 'id,displayName' });
+
+      await server.tools.get('download-bytes')!.handler({
+        target: '/users/abc/photo/$value',
+      });
+
+      expect(graphClient.graphRequest).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves the body untouched when no select was passed', async () => {
       const { result } = await run({});
       expect(JSON.parse(result.content[0].text)).toEqual(untrimmed);
@@ -4466,6 +5372,381 @@ describe('graph-tools', () => {
       const { isDestructiveOperation } = await loadModule();
       expect(isDestructiveOperation('PATCH', { readOnly: true } as any)).toBe(true);
       expect(isDestructiveOperation('DELETE', { readOnly: true } as any)).toBe(true);
+    });
+  });
+
+  describe('rewriteMentionShorthand', () => {
+    const U1 = '11111111-2222-3333-4444-555555555555';
+    const U2 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const html = (content: string, extra: Record<string, unknown> = {}) => ({
+      body: { contentType: 'html', content },
+      ...extra,
+    });
+    const mention = (id: number, userId: string, name: string) => ({
+      id,
+      mentionText: name,
+      mentioned: { user: { id: userId, displayName: name, userIdentityType: 'aadUser' } },
+    });
+
+    it('rewrites one tag and builds the mentions array', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      expect(rewriteMentionShorthand(html(`Hi <at user-id="${U1}">Jane Doe</at>!`)).body).toEqual(
+        html('Hi <at id="0">Jane Doe</at>!', { mentions: [mention(0, U1, 'Jane Doe')] })
+      );
+    });
+
+    it('numbers several tags in order, including a repeated user', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const out = rewriteMentionShorthand(
+        html(
+          `<at user-id="${U1}">Jane</at> <at user-id="${U2}">Bob</at> <at user-id="${U1}">Jane</at>`
+        )
+      ).body as any;
+      expect(out.body.content).toBe(
+        '<at id="0">Jane</at> <at id="1">Bob</at> <at id="2">Jane</at>'
+      );
+      expect(out.mentions.map((m: any) => m.id)).toEqual([0, 1, 2]);
+    });
+
+    it('starts above ids already in the content and mentions', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const input = html(`<at id="0">Old</at> <at user-id="${U1}">Jane</at>`, {
+        mentions: [mention(0, U2, 'Old')],
+      });
+      const out = rewriteMentionShorthand(input).body as any;
+      expect(out.body.content).toBe('<at id="0">Old</at> <at id="1">Jane</at>');
+      expect(out.mentions).toEqual([mention(0, U2, 'Old'), mention(1, U1, 'Jane')]);
+    });
+
+    it('passes a correct hand-built body through unchanged', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const input = html('<at id="0">Jane</at>', { mentions: [mention(0, U1, 'Jane')] });
+      expect(rewriteMentionShorthand(input).body).toBe(input);
+    });
+
+    it('returns an error for a user-id that is not a GUID', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const input = html('<at user-id="jane@contoso.com">Jane</at>');
+      const out = rewriteMentionShorthand(input);
+      expect(out.error).toContain('jane@contoso.com');
+      expect(out.body).toBe(input);
+    });
+
+    it('leaves non-html content without the shorthand alone', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const text = { body: { contentType: 'text', content: 'plain words' } };
+      const bare = { body: { content: 'plain words' } };
+      expect(rewriteMentionShorthand(text).body).toBe(text);
+      expect(rewriteMentionShorthand(bare).body).toBe(bare);
+    });
+
+    it.each([
+      ['text', { contentType: 'text' }],
+      ['missing', {}],
+    ])('returns an error for the shorthand when contentType is %s', async (_label, type) => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const input = { body: { ...type, content: `<at user-id="${U1}">Jane</at>` } };
+      const out = rewriteMentionShorthand(input);
+      expect(out.error).toContain('contentType');
+      expect(out.body).toBe(input);
+    });
+
+    it.each([
+      ['single-quoted user-id', `<at user-id='${U1}'>Jane</at>`],
+      ['spaces around =', `<at user-id = "${U1}">Jane</at>`],
+      ['an extra attribute', `<at user-id="${U1}" class="x">Jane</at>`],
+      ['nested markup in the name', `<at user-id="${U1}"><b>Jane</b></at>`],
+    ])('returns an error for an unsupported tag form: %s', async (_label, tag) => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const input = html(`Hi ${tag}`);
+      const out = rewriteMentionShorthand(input);
+      expect(out.error).toContain('Unsupported mention tag form');
+      expect(out.body).toBe(input);
+    });
+
+    it('leaves a raw string body alone', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      expect(rewriteMentionShorthand('{"body":{}}').body).toBe('{"body":{}}');
+      expect(rewriteMentionShorthand(null).body).toBeNull();
+    });
+
+    it('keeps the display name verbatim', async () => {
+      const { rewriteMentionShorthand } = await loadModule();
+      const out = rewriteMentionShorthand(html(`<at user-id="${U1}">Smith &amp; Co</at>`))
+        .body as any;
+      expect(out.body.content).toBe('<at id="0">Smith &amp; Co</at>');
+      expect(out.mentions[0].mentionText).toBe('Smith &amp; Co');
+    });
+  });
+
+  describe('mention shorthand (tool wiring)', () => {
+    const U1 = '11111111-2222-3333-4444-555555555555';
+    const aliases = [
+      ['send-channel-message', 'post'],
+      ['reply-to-channel-message', 'post'],
+      ['update-channel-message', 'patch'],
+      ['update-channel-message-reply', 'patch'],
+      ['send-chat-message', 'post'],
+      ['update-chat-message', 'patch'],
+    ] as const;
+
+    async function call(alias: string, method: string, body: unknown, flagged = true) {
+      mockEndpoints.push(
+        makeEndpoint({
+          alias,
+          method,
+          path: '/chats/{chat-id}/messages',
+          parameters: [{ name: 'body', type: 'Body', schema: z.object({}).loose() }],
+        })
+      );
+      mockEndpointsJson = [
+        makeConfig({
+          toolName: alias,
+          method,
+          pathPattern: '/chats/{chat-id}/messages',
+          mentionShorthand: flagged,
+        }),
+      ];
+      const graphClient = createMockGraphClient([
+        { content: [{ type: 'text', text: JSON.stringify({ id: 'm1' }) }] },
+      ]);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+      const result = await server.tools
+        .get(alias)!
+        .handler({ 'chat-id': 'c1', body, confirm: true });
+      return { result, graphClient };
+    }
+    const sent = (graphClient: any) => JSON.parse(graphClient.graphRequest.mock.calls[0][1].body);
+
+    it.each(aliases)('rewrites the shorthand on %s', async (alias, method) => {
+      const { graphClient } = await call(alias, method, {
+        body: { contentType: 'html', content: `Hi <at user-id="${U1}">Jane</at>` },
+      });
+      const out = sent(graphClient);
+      expect(out.body.content).toBe('Hi <at id="0">Jane</at>');
+      expect(out.mentions).toEqual([
+        {
+          id: 0,
+          mentionText: 'Jane',
+          mentioned: { user: { id: U1, displayName: 'Jane', userIdentityType: 'aadUser' } },
+        },
+      ]);
+    });
+
+    it('returns a tool error and sends nothing for a bad user-id', async () => {
+      const { result, graphClient } = await call('send-chat-message', 'post', {
+        body: { contentType: 'html', content: '<at user-id="jane">Jane</at>' },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('not an Entra object id');
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+    });
+
+    it('does not rewrite on a tool without mentionShorthand', async () => {
+      const { graphClient } = await call(
+        'create-draft-email',
+        'post',
+        { body: { contentType: 'html', content: `<at user-id="${U1}">Jane</at>` } },
+        false
+      );
+      expect(sent(graphClient).body.content).toBe(`<at user-id="${U1}">Jane</at>`);
+    });
+
+    it('lists only tools that exist in endpoints.json and documents the shorthand', async () => {
+      // fs is mocked above to serve mockEndpointsJson for this path; read the real file
+      const actualFs = await vi.importActual<typeof import('fs')>('fs');
+      const endpoints = JSON.parse(
+        actualFs.readFileSync(join(__dirname, '..', 'endpoints.json'), 'utf8')
+      ) as Array<{ toolName: string; llmTip?: string }>;
+      for (const [alias] of aliases) {
+        const entry = endpoints.find((e) => e.toolName === alias);
+        expect(entry, alias).toBeDefined();
+        const tip = entry!.llmTip!;
+        expect(tip, alias).toContain('user-id=');
+        // the name param ships in a separate PR; this one must stand alone
+        expect(tip, alias).not.toContain('name param');
+        // conversationMember has both id (membership id) and userId (the GUID)
+        expect(tip, alias).toContain('userId');
+        // the raw form is the fallback, not a second copy of the same instruction
+        expect(tip.split('To @mention someone').length - 1, alias).toBe(1);
+      }
+    });
+  });
+
+  describe('filterMembersByName', () => {
+    const body = {
+      value: [
+        { id: '1', displayName: 'Jane Doe', email: 'jane@contoso.com' },
+        { id: '2', displayName: 'John Smith', email: 'jsmith@contoso.com' },
+        { id: '3', displayName: null, email: null },
+      ],
+      '@odata.count': 3,
+    };
+    const ids = (r: any) => r.value.map((m: any) => m.id);
+
+    it('matches displayName case-insensitively', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(ids(filterMembersByName(body, 'JANE'))).toEqual(['1']);
+    });
+
+    it('matches email', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(ids(filterMembersByName(body, 'jsmith@'))).toEqual(['2']);
+    });
+
+    it('returns an empty value array when nothing matches', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(ids(filterMembersByName(body, 'zzz'))).toEqual([]);
+    });
+
+    it('returns everything for an empty or whitespace-only name', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(ids(filterMembersByName(body, '   '))).toEqual(['1', '2', '3']);
+    });
+
+    it('does not match or throw on null fields', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(ids(filterMembersByName(body, 'null'))).toEqual([]);
+    });
+
+    it('keeps other top-level fields', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect((filterMembersByName(body, 'jane') as any)['@odata.count']).toBe(3);
+    });
+
+    it('returns non-collection input unchanged', async () => {
+      const { filterMembersByName } = await loadModule();
+      expect(filterMembersByName('plain', 'x')).toBe('plain');
+      expect(filterMembersByName({ id: '1' }, 'x')).toEqual({ id: '1' });
+    });
+  });
+
+  describe('member name filter (tool wiring)', () => {
+    const membersBody = {
+      value: [
+        { id: '1', displayName: 'Jane Doe', email: 'jane@contoso.com' },
+        { id: '2', displayName: 'John Smith', email: 'jsmith@contoso.com' },
+        { id: '3', displayName: null, email: null },
+      ],
+      '@odata.count': 3,
+    };
+    const page = (b: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(b) }] });
+    const ids = (result: any) => JSON.parse(result.content[0].text).value.map((m: any) => m.id);
+
+    async function run(
+      args: Record<string, unknown>,
+      responses: any[] = [page(membersBody)],
+      alias = 'list-team-members',
+      path = '/teams/{team-id}/members',
+      outputFormat: 'json' | 'toon' = 'json'
+    ) {
+      mockEndpoints.push(makeEndpoint({ alias, path }));
+      mockEndpointsJson = [makeConfig({ toolName: alias, pathPattern: path, nameFilter: true })];
+      const graphClient = createMockGraphClient(responses, outputFormat);
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
+      const result = await server.tools.get(alias)!.handler({ 'team-id': 't1', ...args });
+      return { result, graphClient };
+    }
+
+    it('filters list-team-members by name', async () => {
+      const { result } = await run({ name: 'jane' });
+      expect(ids(result)).toEqual(['1']);
+    });
+
+    it('filters list-chat-members by email', async () => {
+      const { result } = await run(
+        { 'chat-id': 'c1', name: 'jsmith' },
+        [page(membersBody)],
+        'list-chat-members',
+        '/chats/{chat-id}/members'
+      );
+      expect(ids(result)).toEqual(['2']);
+    });
+
+    it('does not send name to Graph', async () => {
+      const { graphClient } = await run({ name: 'jane' });
+      expect(graphClient.graphRequest.mock.calls[0][0]).not.toContain('name');
+    });
+
+    it('returns the full list for a whitespace-only name', async () => {
+      const { result } = await run({ name: '  ' });
+      expect(ids(result)).toEqual(['1', '2', '3']);
+    });
+
+    it('leaves an error response untouched', async () => {
+      const err = { content: [{ type: 'text', text: '{"error":"nope"}' }], isError: true };
+      const { result } = await run({ name: 'jane' }, [err]);
+      expect(result.content[0].text).toBe('{"error":"nope"}');
+    });
+
+    it('keeps @odata.count as the unfiltered total', async () => {
+      const { result } = await run({ name: 'jane' });
+      expect(JSON.parse(result.content[0].text)['@odata.count']).toBe(3);
+    });
+
+    it('filters after fetchAllPages merges the pages', async () => {
+      const { result } = await run({ name: 'ann', fetchAllPages: true }, [
+        page({
+          value: [{ id: '1', displayName: 'Ann', email: 'a@x.com' }],
+          '@odata.nextLink': 'https://graph.microsoft.com/v1.0/teams/t1/members?$skiptoken=x',
+        }),
+        page({
+          value: [
+            { id: '2', displayName: 'Bob', email: 'b@x.com' },
+            { id: '3', displayName: 'Annette', email: 'n@x.com' },
+          ],
+        }),
+      ]);
+      expect(ids(result)).toEqual(['1', '3']);
+    });
+
+    it('matches only fields that survive $select projection', async () => {
+      const { result } = await run({ select: 'id,displayName', name: 'contoso' });
+      expect(ids(result)).toEqual([]);
+    });
+
+    describe('under --toon', () => {
+      // The mock serialize() prefixes TOON: so a filter that parses serialized output throws
+      const parseToon = (result: any) => JSON.parse(result.content[0].text.replace(/^TOON:/, ''));
+      const toon = (args: Record<string, unknown>, responses = [page(membersBody)]) =>
+        run(args, responses, 'list-team-members', '/teams/{team-id}/members', 'toon');
+
+      it('filters when no projection or merge applies', async () => {
+        const { result } = await toon({ name: 'jane' });
+        expect(parseToon(result).value.map((m: any) => m.id)).toEqual(['1']);
+      });
+
+      it('filters when $select projects the body', async () => {
+        const { result } = await toon({ select: 'id,displayName', name: 'jane' });
+        expect(parseToon(result).value).toEqual([{ id: '1', displayName: 'Jane Doe' }]);
+      });
+
+      it('filters after fetchAllPages merges the pages', async () => {
+        const { result } = await toon({ name: 'ann', fetchAllPages: true }, [
+          page({
+            value: [{ id: '1', displayName: 'Ann', email: 'a@x.com' }],
+            '@odata.nextLink': 'https://graph.microsoft.com/v1.0/teams/t1/members?$skiptoken=x',
+          }),
+          page({
+            value: [
+              { id: '2', displayName: 'Bob', email: 'b@x.com' },
+              { id: '3', displayName: 'Annette', email: 'n@x.com' },
+            ],
+          }),
+        ]);
+        expect(parseToon(result).value.map((m: any) => m.id)).toEqual(['1', '3']);
+      });
+    });
+
+    it('still matches a projected field', async () => {
+      const { result } = await run({ select: 'id,displayName', name: 'jane' });
+      expect(JSON.parse(result.content[0].text).value).toEqual([
+        { id: '1', displayName: 'Jane Doe' },
+      ]);
     });
   });
 });

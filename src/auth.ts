@@ -1,11 +1,19 @@
 import type { AccountInfo, Configuration, ICachePlugin, TokenCacheContext } from '@azure/msal-node';
 import { AuthError, PublicClientApplication } from '@azure/msal-node';
 import logger from './logger.js';
+import { describeText } from './lib/log-safe.js';
+import { ACCOUNT_ALLOWED_SCOPES_SOURCE, ANY_OTHER_ACCOUNT } from './lib/account-allowed-scopes.js';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import { getSecrets, type AppSecrets } from './secrets.js';
-import { getCloudEndpoints, getDefaultClientId } from './cloud-config.js';
+import {
+  AppTokenClient,
+  describeAppToken,
+  managedIdentitySecrets,
+  usesManagedIdentity,
+} from './app-mode.js';
+import { getCloudEndpoints, getDefaultClientId, getGraphBaseUrl } from './cloud-config.js';
 import {
   dedupeRefreshTokens,
   type CanonicalKeyFor,
@@ -32,6 +40,8 @@ interface EndpointConfig {
   // held (e.g. copilot-retrieve needs Files.Read.All + Sites.Read.All, OR ExternalItem.Read.All).
   scopes?: string[] | string[][];
   workScopes?: string[] | string[][];
+  // Application permissions for --app-mode. Only endpoints that have this field exist there.
+  appScopes?: string[] | string[][];
   llmTip?: string;
   readOnly?: boolean;
   presets?: string[]; // Presets this endpoint belongs to (mail, outlook, personal, ...)
@@ -265,8 +275,8 @@ interface ScopeHierarchy {
 }
 
 const SCOPE_HIERARCHY: ScopeHierarchy = {
-  'Chat.ReadWrite': ['Chat.Read', 'Chat.ReadBasic'],
-  'Chat.Read': ['Chat.ReadBasic'],
+  'Chat.ReadWrite': ['Chat.Read', 'Chat.ReadBasic', 'ChatMessage.Read'],
+  'Chat.Read': ['Chat.ReadBasic', 'ChatMessage.Read'],
   'Mail.ReadWrite': ['Mail.Read'],
   'Calendars.ReadWrite': ['Calendars.Read'],
   'Files.ReadWrite': ['Files.Read'],
@@ -276,6 +286,7 @@ const SCOPE_HIERARCHY: ScopeHierarchy = {
 
 interface AllowedScopeOptions {
   orgMode?: boolean;
+  appMode?: boolean;
   enabledTools?: string;
   readOnly?: boolean;
   allowedScopes?: string;
@@ -298,6 +309,36 @@ interface ScopeDiagnostics {
   extraAllowedScopesNotUsedByTools: string[];
 }
 
+/**
+ * Which endpoints.json field decides a tool: `scopes` (personal), `scopes` + `workScopes`
+ * (org), or `appScopes` alone (app). `true`/`false` mean org/personal for older callers.
+ */
+export type ScopeMode = 'personal' | 'org' | 'app';
+
+function toScopeMode(mode: boolean | ScopeMode = false): ScopeMode {
+  if (mode === true) return 'org';
+  if (mode === false) return 'personal';
+  return mode;
+}
+
+export function scopeModeFor(options: { orgMode?: boolean; appMode?: boolean }): ScopeMode {
+  if (options.appMode) return 'app';
+  return options.orgMode ? 'org' : 'personal';
+}
+
+type ScopeFields = Pick<EndpointConfig, 'scopes' | 'workScopes' | 'appScopes'>;
+
+/** Whether an endpoint exists at all in this mode, before read-only, tool filters and allowlists. */
+export function isEndpointInScopeMode(
+  endpoint: ScopeFields | undefined,
+  mode: boolean | ScopeMode = false
+): boolean {
+  const scopeMode = toScopeMode(mode);
+  if (scopeMode === 'app') return endpoint?.appScopes !== undefined;
+  if (scopeMode === 'personal' && endpoint && !endpoint.scopes && endpoint.workScopes) return false;
+  return true;
+}
+
 function parseAllowedScopes(value?: string): string[] | undefined {
   if (value === undefined) {
     return undefined;
@@ -307,8 +348,8 @@ function parseAllowedScopes(value?: string): string[] | undefined {
 }
 
 function getEndpointRequiredScopes(
-  endpoint: Pick<EndpointConfig, 'scopes' | 'workScopes'> | undefined,
-  includeWorkAccountScopes: boolean = false
+  endpoint: ScopeFields | undefined,
+  includeWorkAccountScopes: boolean | ScopeMode = false
 ): string[] {
   if (!endpoint) {
     return [];
@@ -338,14 +379,18 @@ function toScopeGroups(value?: string[] | string[][]): string[][] {
  * endpoints.json validation, so in practice only one side contributes groups.
  */
 function getEndpointScopeGroups(
-  endpoint: Pick<EndpointConfig, 'scopes' | 'workScopes'> | undefined,
-  includeWorkAccountScopes: boolean = false
+  endpoint: ScopeFields | undefined,
+  includeWorkAccountScopes: boolean | ScopeMode = false
 ): string[][] {
   if (!endpoint) {
     return [];
   }
+  const mode = toScopeMode(includeWorkAccountScopes);
+  if (mode === 'app') {
+    return toScopeGroups(endpoint.appScopes);
+  }
   const groups = [...toScopeGroups(endpoint.scopes)];
-  if (includeWorkAccountScopes) {
+  if (mode === 'org') {
     groups.push(...toScopeGroups(endpoint.workScopes));
   }
   return groups;
@@ -358,8 +403,8 @@ function getEndpointScopeGroups(
  * to --extra-scopes. Flat (single-group) endpoints are unaffected.
  */
 function getEndpointLoginScopes(
-  endpoint: Pick<EndpointConfig, 'scopes' | 'workScopes'> | undefined,
-  includeWorkAccountScopes: boolean = false
+  endpoint: ScopeFields | undefined,
+  includeWorkAccountScopes: boolean | ScopeMode = false
 ): string[] {
   const groups = getEndpointScopeGroups(endpoint, includeWorkAccountScopes);
   return groups.length > 0 ? groups[0] : [];
@@ -468,7 +513,7 @@ function buildScopesFromEndpoints(
     }
 
     // Skip endpoints that only have workScopes if not in work mode
-    if (!includeWorkAccountScopes && !endpoint.scopes && endpoint.workScopes) {
+    if (!isEndpointInScopeMode(endpoint, includeWorkAccountScopes)) {
       return;
     }
 
@@ -539,7 +584,7 @@ function isScopeUsedByTools(allowedScope: string, toolScopes: string[]): boolean
 
 function endpointMatchesNormalToolSurface(
   endpoint: EndpointConfig,
-  includeWorkAccountScopes: boolean,
+  includeWorkAccountScopes: boolean | ScopeMode,
   enabledToolsRegex?: RegExp,
   readOnly: boolean = false
 ): boolean {
@@ -553,11 +598,7 @@ function endpointMatchesNormalToolSurface(
     return false;
   }
 
-  if (!includeWorkAccountScopes && !endpoint.scopes && endpoint.workScopes) {
-    return false;
-  }
-
-  return true;
+  return isEndpointInScopeMode(endpoint, includeWorkAccountScopes);
 }
 
 function buildAllowedScopeDiagnostics(options: AllowedScopeOptions = {}): ScopeDiagnostics {
@@ -579,12 +620,13 @@ function buildAllowedScopeDiagnostics(options: AllowedScopeOptions = {}): ScopeD
   // allowed scope is used by some tool (an OR-group's non-primary scopes still count).
   const effectiveToolScopesAllGroups = new Set<string>();
   const disabledTools: DisabledToolScope[] = [];
+  const mode = scopeModeFor(options);
 
   for (const endpoint of endpoints.default) {
     if (
       !endpointMatchesNormalToolSurface(
         endpoint,
-        Boolean(options.orgMode),
+        mode,
         enabledToolsRegex,
         Boolean(options.readOnly)
       )
@@ -592,9 +634,9 @@ function buildAllowedScopeDiagnostics(options: AllowedScopeOptions = {}): ScopeD
       continue;
     }
 
-    const scopeGroups = getEndpointScopeGroups(endpoint, Boolean(options.orgMode));
-    const loginScopes = getEndpointLoginScopes(endpoint, Boolean(options.orgMode));
-    const allScopes = getEndpointRequiredScopes(endpoint, Boolean(options.orgMode));
+    const scopeGroups = getEndpointScopeGroups(endpoint, mode);
+    const loginScopes = getEndpointLoginScopes(endpoint, mode);
+    const allScopes = getEndpointRequiredScopes(endpoint, mode);
     loginScopes.forEach((scope) => normalToolScopes.add(scope));
 
     const missingScopes = getMissingAllowedScopesForGroups(scopeGroups, allowedScopes);
@@ -688,6 +730,11 @@ interface LoginTestResult {
     displayName: string;
     userPrincipalName: string;
   };
+  appData?: {
+    appId?: string;
+    tenantId?: string;
+    roles: string[];
+  };
 }
 
 interface ExpectedAccountOptions {
@@ -697,6 +744,10 @@ interface ExpectedAccountOptions {
 
 interface AuthManagerCreateOptions {
   storage?: TokenCacheStorage;
+  /** --app-mode: client-credentials tokens instead of a signed-in account. */
+  appMode?: boolean;
+  /** --account-allowed-scopes, parsed: each named account's scope ceiling. */
+  accountAllowedScopes?: Map<string, string[]>;
 }
 
 /**
@@ -786,6 +837,10 @@ class AuthManager {
    * about - with several cached, one account's failure must not answer for another (#648).
    */
   private loginPersistence: { homeAccountId: string; message: string } | null;
+  private appClient: AppTokenClient | null = null;
+  private appSecrets: AppSecrets | null = null;
+  /** --account-allowed-scopes: keyed by lowercased email or homeAccountId. */
+  private accountAllowedScopes: Map<string, string[]> | null = null;
 
   constructor(
     config: Configuration,
@@ -837,12 +892,115 @@ class AuthManager {
     expectedAccount?: ExpectedAccountOptions,
     options: AuthManagerCreateOptions = {}
   ): Promise<AuthManager> {
-    const secrets = await getSecrets();
-    const config = createMsalConfig(secrets);
+    const managedIdentity = Boolean(options.appMode) && usesManagedIdentity();
+    const secrets = managedIdentity ? managedIdentitySecrets() : await getSecrets();
+    // The public client is never used in app mode, but a managed identity on a cloud with
+    // no built-in app (GCC High) still needs some client id to construct it
+    const config = createMsalConfig(
+      managedIdentity && !secrets.clientId
+        ? { ...secrets, clientId: '00000000-0000-0000-0000-000000000000' }
+        : secrets
+    );
     const storage =
       options.storage ??
       (await createTokenCacheStorage({ allowCommandStorage: false, logProvider: true }));
-    return new AuthManager(config, scopes, expectedAccount, storage);
+    const authManager = new AuthManager(config, scopes, expectedAccount, storage);
+    authManager.setAccountAllowedScopes(options.accountAllowedScopes);
+    if (options.appMode) {
+      authManager.appClient = new AppTokenClient(secrets);
+      authManager.appSecrets = secrets;
+    }
+    return authManager;
+  }
+
+  isAppMode(): boolean {
+    return this.appClient !== null;
+  }
+
+  /**
+   * Sets each named account's scope ceiling (--account-allowed-scopes). One server can then
+   * hold accounts that consented to different scopes: a personal account next to a work
+   * account signed in with work-only scopes such as Mail.Read.Shared, which Microsoft
+   * refuses for personal accounts. Accounts not named keep the server's scopes.
+   */
+  setAccountAllowedScopes(allowances: Map<string, string[]> | undefined): void {
+    this.accountAllowedScopes = allowances && allowances.size > 0 ? allowances : null;
+    this.accessToken = null;
+    this.tokenExpiry = null;
+  }
+
+  /** The account's own entry, else the `*` entry for accounts not named, else none. */
+  private accountAllowance(account: AccountInfo): string[] | null {
+    if (!this.accountAllowedScopes) return null;
+    const byName = account.username
+      ? this.accountAllowedScopes.get(account.username.toLowerCase())
+      : undefined;
+    return (
+      byName ??
+      this.accountAllowedScopes.get(account.homeAccountId.toLowerCase()) ??
+      this.accountAllowedScopes.get(ANY_OTHER_ACCOUNT) ??
+      null
+    );
+  }
+
+  /**
+   * The scopes this account may request: all of the server's unless it has a ceiling. A
+   * ceiling can step a server scope down (Mail.Read under a server's Mail.ReadWrite), never up.
+   */
+  scopesForAccount(account: AccountInfo): string[] {
+    const allowance = this.accountAllowance(account);
+    if (!allowance) return this.scopes;
+    const allowed = new Set(collapseScopeHierarchy(allowance));
+    const kept = this.scopes.filter((scope) => allowed.has(scope));
+    // Only scopes the entry names itself, so no made-up scope from the hierarchy is requested
+    const server = new Set(collapseScopeHierarchy(this.scopes));
+    const keptCovers = new Set(collapseScopeHierarchy(kept));
+    const lowered = allowance.filter((scope) => server.has(scope) && !keptCovers.has(scope));
+    const steppedDown = lowered.filter(
+      (scope) =>
+        !lowered.some((other) => other !== scope && collapseScopeHierarchy([other]).includes(scope))
+    );
+    return [...kept, ...steppedDown];
+  }
+
+  /**
+   * What a silent request for this account asks for. An account whose ceiling leaves none of
+   * the server's scopes is refused here rather than sent to MSAL with an empty list.
+   */
+  private silentScopesFor(account: AccountInfo): string[] {
+    const scopes = this.scopesForAccount(account);
+    if (scopes.length === 0 && this.scopes.length > 0) {
+      throw new Error(
+        `Account '${this.describeAccount(account)}' is allowed none of the scopes this server requests (${ACCOUNT_ALLOWED_SCOPES_SOURCE}).`
+      );
+    }
+    return scopes;
+  }
+
+  /**
+   * The scopes a tool needs that this account's ceiling leaves out, or [] when the account
+   * has no ceiling or one of the tool's scope groups fits it. Only groups the server itself
+   * requests count, so an alternative this server never asks for is not held against the
+   * account.
+   */
+  missingScopesForAccount(account: AccountInfo, scopeGroups: string[][]): string[] {
+    if (!this.accountAllowance(account) || scopeGroups.length === 0) return [];
+    const server = new Set(collapseScopeHierarchy(this.scopes));
+    const requestable = scopeGroups.filter((group) => group.every((scope) => server.has(scope)));
+    if (requestable.length === 0) return [];
+    const allowed = new Set(collapseScopeHierarchy(this.scopesForAccount(account)));
+    let closest: string[] | undefined;
+    for (const group of requestable) {
+      const missing = group.filter((scope) => !allowed.has(scope));
+      if (missing.length === 0) return [];
+      if (!closest || missing.length < closest.length) closest = missing;
+    }
+    return closest ?? [];
+  }
+
+  /** The secrets app mode was set up with, so the server does not load them a second way. */
+  getAppSecrets(): AppSecrets | null {
+    return this.appSecrets;
   }
 
   async loadTokenCache(): Promise<void> {
@@ -1213,6 +1371,10 @@ class AuthManager {
   }
 
   async getToken(forceRefresh = false): Promise<string | null> {
+    if (this.appClient) {
+      return this.appClient.getToken();
+    }
+
     if (this.isOAuthMode && this.oauthToken) {
       return this.oauthToken;
     }
@@ -1226,7 +1388,7 @@ class AuthManager {
     if (currentAccount) {
       const silentRequest = {
         account: currentAccount,
-        scopes: this.scopes,
+        scopes: this.silentScopesFor(currentAccount),
       };
 
       try {
@@ -1401,6 +1563,9 @@ class AuthManager {
   }
 
   async testLogin(): Promise<LoginTestResult> {
+    if (this.appClient) {
+      return this.testAppLogin(this.appClient);
+    }
     try {
       logger.info('Testing login...');
       // A sign-in whose tokens never reached the cache reports its failure here: on the
@@ -1425,8 +1590,7 @@ class AuthManager {
 
       try {
         const secrets = await getSecrets();
-        const cloudEndpoints = getCloudEndpoints(secrets.cloudType);
-        const response = await fetch(`${cloudEndpoints.graphApi}/v1.0/me`, {
+        const response = await fetch(`${getGraphBaseUrl(secrets.cloudType)}/v1.0/me`, {
           headers: {
             Authorization: `Bearer ${token}`,
           },
@@ -1445,7 +1609,9 @@ class AuthManager {
           };
         } else {
           const errorText = await response.text();
-          logger.error(`Graph API user data fetch failed: ${response.status} - ${errorText}`);
+          logger.error(
+            `Graph API user data fetch failed: ${response.status} ${describeText(errorText)}`
+          );
           return {
             success: false,
             message: `Login successful but Graph API access failed: ${response.status}`,
@@ -1464,6 +1630,22 @@ class AuthManager {
         success: false,
         message: `Login failed: ${(error as Error).message}`,
       };
+    }
+  }
+
+  // No /me for an app token: report the roles claim instead. It is empty for an app that only
+  // has Exchange RBAC for Applications grants, so an empty one is a hint, not a failure.
+  private async testAppLogin(appClient: AppTokenClient): Promise<LoginTestResult> {
+    try {
+      const appData = describeAppToken(await appClient.getToken());
+      const message =
+        appData.roles.length > 0
+          ? 'App token acquired'
+          : 'App token acquired, but it carries no Microsoft Entra application permissions. Fine if access comes only from Exchange RBAC for Applications; otherwise grant permissions and admin consent.';
+      return { success: true, message, appData };
+    } catch (error) {
+      logger.error(`App token request failed: ${describeAuthError(error)}`);
+      return { success: false, message: `App token request failed: ${(error as Error).message}` };
     }
   }
 
@@ -1597,7 +1779,7 @@ class AuthManager {
    * Used to decide whether to inject the `account` parameter into tool schemas.
    */
   async isMultiAccount(): Promise<boolean> {
-    if (this.hasExpectedAccount()) {
+    if (this.appClient || this.hasExpectedAccount()) {
       return false;
     }
     const accounts = await this.msalApp.getTokenCache().getAllAccounts();
@@ -1614,9 +1796,22 @@ class AuthManager {
    *  3. If identifier is empty/undefined AND only 1 account exists → auto-select
    *  4. If identifier is empty/undefined AND multiple accounts → use selectedAccountId or throw
    *
+   * The token is requested with the account's own scopes (see scopesForAccount). With
+   * `scopeGroups` (a tool's alternative scope sets), an account whose ceiling fits none of
+   * them is refused before any token is fetched, naming the scopes it lacks.
+   *
    * @returns The access token string.
    */
-  async getTokenForAccount(identifier?: string): Promise<string> {
+  async getTokenForAccount(identifier?: string, scopeGroups?: string[][]): Promise<string> {
+    if (this.appClient) {
+      if (identifier) {
+        throw new Error(
+          `Cannot switch to account '${identifier}': the server is in app mode and has no signed-in accounts.`
+        );
+      }
+      return this.appClient.getToken();
+    }
+
     if (this.isOAuthMode && this.oauthToken) {
       // Refuse instead of silently returning the bearer's identity (discussion #467):
       // in OAuth mode the token comes from the connecting client and cannot be
@@ -1676,9 +1871,18 @@ class AuthManager {
       }
     }
 
+    const missing = scopeGroups ? this.missingScopesForAccount(targetAccount, scopeGroups) : [];
+    if (missing.length > 0) {
+      throw new Error(
+        `Account '${this.describeAccount(targetAccount)}' is not allowed ${missing.join(', ')}, ` +
+          `which this tool needs: its scopes are limited by ${ACCOUNT_ALLOWED_SCOPES_SOURCE}. ` +
+          `Use another account, or allow the scopes for this account and sign it in again with them.`
+      );
+    }
+
     const silentRequest = {
       account: targetAccount,
-      scopes: this.scopes,
+      scopes: this.silentScopesFor(targetAccount),
     };
 
     try {

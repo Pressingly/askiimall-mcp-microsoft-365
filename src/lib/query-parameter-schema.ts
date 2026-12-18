@@ -1,45 +1,83 @@
 import { z } from 'zod';
-import { getODataParamDescription, shouldOmitTopParam } from './param-descriptions.js';
-import { capQueryTop, isQueryOptionWithheld } from './query-option-allowlist.js';
+import type { ToolParameter } from '../generated/endpoint-types.js';
+import {
+  getODataParamDescription,
+  isQueryParamSupported,
+  type QueryParamConfig,
+} from './param-descriptions.js';
 
-// Microsoft's OpenAPI collection parameters disagree with these endpoints' REST contracts:
-// https://learn.microsoft.com/en-us/graph/api/user-list-joinedteams
-// https://learn.microsoft.com/en-us/graph/api/associatedteaminfo-list
-const TEAM_LIST_TOOLS = new Set(['list-joined-teams', 'list-my-associated-teams']);
-const CUSTOM_EMOJI_QUERY_DESCRIPTIONS: Record<string, string> = {
-  top: 'Number of custom emojis to return in one page. Base64 image content is opt-in with select; use a small page size when selecting contentBytes.',
-  filter:
-    'OData filter expression for custom emojis, forwarded to Microsoft Graph. Filter support is determined by the beta API.',
-  select:
-    'Properties to return as a comma-separated string or string array. Explicitly select contentBytes to retrieve base64 PNG/GIF images, for example displayName,contentBytes. Graph can return contentBytes: null when it is not explicitly selected.',
+// Our paging cursor. No spec declares it, so its Graph name is ours to keep
+const SKIPTOKEN_PARAMETER: ToolParameter = {
+  name: 'skiptoken',
+  wireName: '$skiptoken',
+  type: 'Query',
+  schema: z.string().optional(),
 };
+
+/** A tool's parameters, plus the skiptoken cursor unless the spec has one. */
+export function withSkiptoken(parameters: ToolParameter[]): ToolParameter[] {
+  return parameters.some((p) => p.name === SKIPTOKEN_PARAMETER.name)
+    ? parameters
+    : [...parameters, SKIPTOKEN_PARAMETER];
+}
+
+/**
+ * The OData options ($top, $select...) the spec declares on any operation, one of each.
+ * A tool without one refuses it by name instead of dropping it unseen; see missingQueryOption.
+ */
+export function specQueryOptions(
+  endpoints: Array<{ parameters?: ToolParameter[] }>
+): ToolParameter[] {
+  const options = new Map<string, ToolParameter>();
+  for (const p of endpoints.flatMap((e) => e.parameters ?? [])) {
+    if (p.type !== 'Query') continue;
+    const key = p.wireName.toLowerCase();
+    if (key.startsWith('$') && !options.has(key)) options.set(key, p);
+  }
+  return [...options.values()];
+}
+
+/** The query parameter a caller or endpoints.json means: the tool's name or Graph's, any case. */
+export function findQueryParameter(
+  parameters: ToolParameter[],
+  name: string
+): ToolParameter | undefined {
+  const lower = name.toLowerCase();
+  return parameters.find(
+    (p) =>
+      p.type === 'Query' && (p.name.toLowerCase() === lower || p.wireName.toLowerCase() === lower)
+  );
+}
+
+/**
+ * The option a caller asked for that its tool lacks: one of the spec's options, or any
+ * other $ name ($format, $apply), which only Graph would read. Undefined for anything else.
+ */
+export function missingQueryOption(
+  options: ToolParameter[],
+  name: string
+): ToolParameter | undefined {
+  const option = findQueryParameter(options, name);
+  if (option || !name.startsWith('$')) return option;
+  return { name: name.replace(/^\$+/, ''), wireName: name, type: 'Query', schema: z.any() };
+}
 
 /**
  * Defines the query contract shared by registration, discovery, and execution.
  * Undefined means the endpoint does not support this query parameter.
  */
 export function queryParameterSchema(
-  toolName: string,
   name: string,
-  providerSchema: z.ZodTypeAny
+  providerSchema: z.ZodTypeAny,
+  config?: QueryParamConfig
 ): z.ZodTypeAny | undefined {
   const bareName = name.replace(/^\$/, '').toLowerCase();
-  if (TEAM_LIST_TOOLS.has(toolName)) return undefined;
-  if (isQueryOptionWithheld(toolName, bareName)) return undefined;
-  // The generated collection schema advertises generic OData options, but the
-  // custom-emoji REST contract documents only $top/$filter. Graph can omit image
-  // bytes from collection responses unless $select=contentBytes is explicit.
-  // Keep the synthetic cursor for following a returned @odata.nextLink.
-  // https://learn.microsoft.com/graph/api/teamworkmessaging-list-customemojis?view=graph-rest-beta
-  if (
-    toolName === 'list-custom-emojis' &&
-    !['top', 'filter', 'select', 'skiptoken'].includes(bareName)
-  ) {
-    return undefined;
-  }
-  if (bareName === 'top' && shouldOmitTopParam(toolName)) return undefined;
+  if (!isQueryParamSupported(config, bareName)) return undefined;
 
-  const source = providerSchema instanceof z.ZodOptional ? providerSchema.unwrap() : providerSchema;
+  const source =
+    providerSchema instanceof z.ZodOptional
+      ? (providerSchema.unwrap() as z.ZodTypeAny)
+      : providerSchema;
   let schema = source;
   switch (bareName) {
     case 'select':
@@ -58,15 +96,20 @@ export function queryParameterSchema(
       schema = z.string();
       break;
     case 'top':
-      // https://learn.microsoft.com/en-us/graph/api/chat-list
-      // Intersect so a stricter bound from the provider is never relaxed.
-      if (toolName === 'list-chats') schema = source.and(z.number().max(50));
-      schema = capQueryTop(toolName, source, schema); // fork: a row's limit replaces the line above
+      // A stricter bound from the provider is never relaxed: zod keeps every max check.
+      // Fork: the limit goes on the number schema itself, not an intersection, so the
+      // advertised JSON schema stays one `integer` with a `maximum`. mcpo builds its
+      // request model from that schema and reads no `allOf`, so an intersection
+      // reached the model as an untyped field (test/query-option-allowlist.test.ts).
+      if (config?.maxTop !== undefined) {
+        if (!(source instanceof z.ZodNumber)) {
+          throw new Error('$top is not a number schema, so its maxTop limit cannot be set');
+        }
+        schema = source.max(config.maxTop);
+      }
       break;
   }
   if (providerSchema.isOptional()) schema = schema.optional();
-  const description =
-    (toolName === 'list-custom-emojis' && CUSTOM_EMOJI_QUERY_DESCRIPTIONS[bareName]) ||
-    getODataParamDescription(bareName);
+  const description = getODataParamDescription(bareName, config);
   return description ? schema.describe(description) : schema;
 }
